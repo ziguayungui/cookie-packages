@@ -42,10 +42,16 @@ Secrets are not returned: `key_present` only reports whether a key is configured
 
 ## Build (OpenWrt SDK or buildroot, 25.12+)
 
+Select the packages (e.g. `CONFIG_PACKAGE_cookie-wifi=y` and
+`CONFIG_PACKAGE_cookie-wifi-ui=y`), then build:
+
 ```sh
 make package/cookie-wifi/compile V=s
 make package/cookie-wifi-ui/compile V=s
 ```
+
+The 25.12 build produces `cookie-wifi-0.1.0-r1.apk` and
+`cookie-wifi-ui-0.1.0-r1.apk` as `noarch` packages.
 
 Target images supplied by the maintainers use OpenWrt 25.12 and APK; verify the
 package output with the matching target SDK. No Node.js runtime is needed on
