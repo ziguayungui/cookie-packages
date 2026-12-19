@@ -1,7 +1,7 @@
 #!/usr/bin/ucode
 // SPDX-License-Identifier: MIT
 //
-// cookie.wifi —— Wi-Fi 管理只读业务 API（rpcd ucode 插件）
+// wifi.manager —— Wi-Fi 管理只读业务 API（rpcd ucode 插件）
 //
 // 独立可复用的 Wi-Fi 管理后端包；不依赖 LuCI，也不要求固件平台。
 // 首轮只提供只读方法 + 诊断探针；写入方法（rename_ssid/confirm/rollback）
@@ -445,4 +445,4 @@ const methods = {
 	}
 };
 
-return { 'cookie.wifi': methods };
+return { 'wifi.manager': methods };

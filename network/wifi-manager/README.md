@@ -1,7 +1,7 @@
-# cookie-wifi
+# wifi-manager
 
 Reusable Wi-Fi management packages for OpenWrt. The backend is exposed through
-rpcd/ubus as `cookie.wifi`; the standalone web UI does not depend on LuCI.
+rpcd/ubus as `wifi.manager`; the standalone web UI does not depend on LuCI.
 
 **Current stage: read-only.** No write API is installed, so these packages do not
 modify wireless configuration.
@@ -10,18 +10,18 @@ modify wireless configuration.
 
 | Binary package | Contents | Dependencies |
 | --- | --- | --- |
-| `cookie-wifi` | `rpcd` ucode backend, ubus object `cookie.wifi` | `rpcd`, `rpcd-mod-ucode`, `rpcd-mod-iwinfo`, `ucode-mod-{ubus,uci,fs}` |
-| `cookie-wifi-ui` | Static self-check page at `/cookie-wifi/` and minimal read-only ACL | `cookie-wifi`, `uhttpd` |
+| `wifi-manager` | `rpcd` ucode backend, ubus object `wifi.manager` | `rpcd`, `rpcd-mod-ucode`, `rpcd-mod-iwinfo`, `ucode-mod-{ubus,uci,fs}` |
+| `wifi-manager-ui` | Static self-check page at `/wifi-manager/` and minimal read-only ACL | `wifi-manager`, `uhttpd` |
 
-Install `cookie-wifi` alone when another frontend or project owns the UI and
-permissions. Install `cookie-wifi-ui` to get the bundled page and ACL.
+Install `wifi-manager` alone when another frontend or project owns the UI and
+permissions. Install `wifi-manager-ui` to get the bundled page and ACL.
 
 ## Source layout
 
 ```text
-backend/rpcd/ucode/cookie.wifi.uc   backend methods
+backend/rpcd/ucode/wifi.manager.uc   backend methods
 web/index.html                     static page (not the final UI)
-acl/cookie-wifi.json               ACL role installed by cookie-wifi-ui
+acl/wifi-manager.json               ACL role installed by wifi-manager-ui
 scripts/verify-readonly.sh         on-device read-only verification
 tests/                             offline ucode tests and fixtures
 ```
@@ -42,16 +42,16 @@ Secrets are not returned: `key_present` only reports whether a key is configured
 
 ## Build (OpenWrt SDK or buildroot, 25.12+)
 
-Select the packages (e.g. `CONFIG_PACKAGE_cookie-wifi=y` and
-`CONFIG_PACKAGE_cookie-wifi-ui=y`), then build:
+Select the packages (e.g. `CONFIG_PACKAGE_wifi-manager=y` and
+`CONFIG_PACKAGE_wifi-manager-ui=y`), then build:
 
 ```sh
-make package/cookie-wifi/compile V=s
-make package/cookie-wifi-ui/compile V=s
+make package/wifi-manager/compile V=s
+make package/wifi-manager-ui/compile V=s
 ```
 
-The 25.12 build produces `cookie-wifi-0.1.0-r1.apk` and
-`cookie-wifi-ui-0.1.0-r1.apk` as `noarch` packages.
+The 25.12 build produces `wifi-manager-0.1.0-r1.apk` and
+`wifi-manager-ui-0.1.0-r1.apk` as `noarch` packages.
 
 Target images supplied by the maintainers use OpenWrt 25.12 and APK; verify the
 package output with the matching target SDK. No Node.js runtime is needed on

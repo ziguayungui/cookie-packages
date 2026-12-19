@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 #
 # 首轮只读验收脚本 —— 在目标设备（ZX7981PD/EP，OpenWrt 24.10.5）上执行。
-# 目的：把 cookie.wifi 的归一化结果与系统原始输出逐项对照，
+# 目的：把 wifi.manager 的归一化结果与系统原始输出逐项对照，
 #       证明字段假设成立；不写入任何配置。
 #
 # 用法：scp 到设备后 sh verify-readonly.sh [输出目录]
@@ -50,29 +50,29 @@ for d in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)\.\(de
 done
 cat "$OUT/05-iwinfo-info.txt"
 
-say "cookie.wifi _probe"
-ubus call cookie.wifi _probe > "$OUT/10-probe.json" 2>&1
+say "wifi.manager _probe"
+ubus call wifi.manager _probe > "$OUT/10-probe.json" 2>&1
 cat "$OUT/10-probe.json"
 
-say "cookie.wifi radios"
-ubus call cookie.wifi radios > "$OUT/11-radios.json" 2>&1
+say "wifi.manager radios"
+ubus call wifi.manager radios > "$OUT/11-radios.json" 2>&1
 cat "$OUT/11-radios.json"
 
-say "cookie.wifi interfaces"
-ubus call cookie.wifi interfaces > "$OUT/12-interfaces.json" 2>&1
+say "wifi.manager interfaces"
+ubus call wifi.manager interfaces > "$OUT/12-interfaces.json" 2>&1
 cat "$OUT/12-interfaces.json"
 
-say "cookie.wifi networks"
-ubus call cookie.wifi networks > "$OUT/13-networks.json" 2>&1
+say "wifi.manager networks"
+ubus call wifi.manager networks > "$OUT/13-networks.json" 2>&1
 cat "$OUT/13-networks.json"
 
-say "cookie.wifi status"
-ubus call cookie.wifi status > "$OUT/14-status.json" 2>&1
+say "wifi.manager status"
+ubus call wifi.manager status > "$OUT/14-status.json" 2>&1
 cat "$OUT/14-status.json"
 
 say "静态页面"
 if command -v wget >/dev/null 2>&1; then
-	wget -q -O /dev/null "http://127.0.0.1/cookie-wifi/" && echo "HTTP OK" || echo "HTTP FAILED"
+	wget -q -O /dev/null "http://127.0.0.1/wifi-manager/" && echo "HTTP OK" || echo "HTTP FAILED"
 else
 	echo "wget 不可用，跳过"
 fi

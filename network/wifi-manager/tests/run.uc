@@ -1,7 +1,7 @@
 #!/usr/bin/ucode
 // SPDX-License-Identifier: MIT
 //
-// cookie.wifi 归一化逻辑的离线测试（桩数据，不访问真实系统）。
+// wifi.manager 归一化逻辑的离线测试（桩数据，不访问真实系统）。
 // 目的：在真机核对之前，先固定 section 关联、可关联性判定与状态汇总的行为。
 //
 // 运行：sh wifi-manager/tests/run.sh   （需要 ucode 可执行文件）
@@ -31,18 +31,18 @@ function find(list, pred) {
 	return null;
 }
 
-// 载入被测插件（把 cookie.wifi.uc 以模块名 cookie_wifi 提供）
-let plugin = require('cookie_wifi');
-let api = plugin['cookie.wifi'];
+// 载入被测插件（把 wifi.manager.uc 以模块名 wifi_manager 提供）
+let plugin = require('wifi_manager');
+let api = plugin['wifi.manager'];
 
-ok(type(api) == 'object', '插件返回 cookie.wifi 对象');
+ok(type(api) == 'object', '插件返回 wifi.manager 对象');
 
 // 受 rpcd 调用的 req 形状：args / info / reply / error
 function invoke(method, args) {
 	let captured = { value: null, error: null };
 	let req = {
 		args: args ?? {},
-		info: { acl: {}, object: { name: 'cookie.wifi' }, method: method },
+		info: { acl: {}, object: { name: 'wifi.manager' }, method: method },
 		reply: function(o) { captured.value = o; },
 		error: function(code, msg) { captured.error = { code: code, msg: msg }; }
 	};

@@ -1,15 +1,15 @@
-# cookie-packages
+# OpenWrt Packages
 
-Reusable OpenWrt packages from the Cookie project.
+A collection of reusable OpenWrt packages for OpenWrt-based firmware projects.
 
 ## Feed
 
 Development:
 
 ```sh
-echo 'src-git cookie https://github.com/ziguayungui/cookie-packages.git;main' >> feeds.conf.default
-./scripts/feeds update cookie
-./scripts/feeds install -a -p cookie
+echo 'src-git custom_packages https://github.com/ziguayungui/cookie-packages.git;main' >> feeds.conf.default
+./scripts/feeds update custom_packages
+./scripts/feeds install -a -p custom_packages
 ```
 
 Release builds should pin a tag or commit instead of following `main`.
@@ -18,9 +18,9 @@ Release builds should pin a tag or commit instead of following `main`.
 
 | Source directory | Binary packages | Purpose |
 | --- | --- | --- |
-| `network/cookie-wifi` | `cookie-wifi`, `cookie-wifi-ui` | Wi-Fi management API and standalone web UI |
+| `network/wifi-manager` | `wifi-manager`, `wifi-manager-ui` | Wi-Fi management API and standalone web UI |
 
-Each package directory carries its own README, source, tests and build rules. Product and firmware documentation lives in the Cookie firmware repository.
+Each package directory carries its own README, source, tests and build rules. Product and firmware documentation lives outside this package repository.
 
 ## License
 

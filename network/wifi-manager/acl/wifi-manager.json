@@ -1,9 +1,9 @@
 {
-	"cookie-wifi": {
-		"description": "Cookie Wi-Fi Manager — 只读无线信息",
+	"wifi-manager": {
+		"description": "Wi-Fi Manager — 只读无线信息",
 		"read": {
 			"ubus": {
-				"cookie.wifi": [
+				"wifi.manager": [
 					"_probe",
 					"radios",
 					"interfaces",
