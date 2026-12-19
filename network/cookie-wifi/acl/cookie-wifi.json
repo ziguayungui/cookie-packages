@@ -1,0 +1,30 @@
+{
+	"cookie-wifi": {
+		"description": "Cookie Wi-Fi Manager — 只读无线信息",
+		"read": {
+			"ubus": {
+				"cookie.wifi": [
+					"_probe",
+					"radios",
+					"interfaces",
+					"networks",
+					"status"
+				],
+				"network.wireless": [
+					"status"
+				],
+				"iwinfo": [
+					"devices"
+				],
+				"ubus": [
+					"list"
+				]
+			},
+			"uci": [
+				"wireless",
+				"network",
+				"firewall"
+			]
+		}
+	}
+}

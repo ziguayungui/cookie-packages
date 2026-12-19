@@ -1,0 +1,128 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: MIT
+//
+// cookie.wifi 归一化逻辑的离线测试（桩数据，不访问真实系统）。
+// 目的：在真机核对之前，先固定 section 关联、可关联性判定与状态汇总的行为。
+//
+// 运行：sh wifi-manager/tests/run.sh   （需要 ucode 可执行文件）
+
+'use strict';
+
+let fails = 0;
+let passes = 0;
+
+function ok(cond, name) {
+	if (cond) {
+		passes++;
+		printf('  PASS  %s\n', name);
+	}
+	else {
+		fails++;
+		printf('  FAIL  %s\n', name);
+	}
+}
+
+function find(list, pred) {
+	/* ucode 的 for-in 对数组迭代的是值本身 */
+	for (let v in list)
+		if (pred(v))
+			return v;
+
+	return null;
+}
+
+// 载入被测插件（把 cookie.wifi.uc 以模块名 cookie_wifi 提供）
+let plugin = require('cookie_wifi');
+let api = plugin['cookie.wifi'];
+
+ok(type(api) == 'object', '插件返回 cookie.wifi 对象');
+
+// 受 rpcd 调用的 req 形状：args / info / reply / error
+function invoke(method, args) {
+	let captured = { value: null, error: null };
+	let req = {
+		args: args ?? {},
+		info: { acl: {}, object: { name: 'cookie.wifi' }, method: method },
+		reply: function(o) { captured.value = o; },
+		error: function(code, msg) { captured.error = { code: code, msg: msg }; }
+	};
+
+	api[method].call(req);
+	return captured;
+}
+
+printf('\n[radios]\n');
+let r = invoke('radios');
+
+ok(r.error == null, 'radios 未报错');
+ok(length(r.value.radios) == 2, '识别 2 个 wifi-device');
+ok(r.value.status_ok == true, 'runtime status 可用');
+
+let r0 = find(r.value.radios, x => x.name == 'radio0');
+ok(r0 != null, '包含 radio0');
+ok(length(r0.interfaces) == 2, 'radio0 关联 2 个 wifi-iface');
+ok(r0.runtime.up == true, 'radio0 运行时 up');
+ok(r0.runtime.bss_count == 2, 'radio0 运行时 BSS 数 = 2');
+ok(r0.channel == '36', 'radio0 配置信道来自 UCI');
+
+printf('\n[interfaces]\n');
+let i = invoke('interfaces');
+
+ok(i.error == null, 'interfaces 未报错');
+ok(length(i.value.interfaces) == 3, '识别 3 个 wifi-iface');
+
+let home = find(i.value.interfaces, x => x.section == 'default_radio0');
+ok(home != null, '包含 default_radio0');
+ok(home.runtime != null, '按 section 命中运行时对象');
+ok(home.runtime.ifname == 'phy0-ap0', 'ifname 来自运行时而非猜测');
+ok(home.runtime.stations == 2, 'station 计数正确');
+ok(home.key_present == true, '报告 key 是否存在');
+ok(home.encryption == 'sae-mixed', '加密方式来自 UCI');
+ok(home['key'] == null, '不回传明文密码');
+
+let guest = find(i.value.interfaces, x => x.section == 'guest0');
+ok(guest.disabled == true, '停用接口标记为 disabled');
+ok(guest.runtime.stations == 0, '空 station 列表计 0');
+
+printf('\n[networks 可关联性]\n');
+let n = invoke('networks');
+ok(n.error == null, 'networks 未报错');
+
+function verdict(name) {
+	let e = find(n.value.networks, x => x.name == name);
+	return e ? e.eligibility : 'missing';
+}
+
+ok(verdict('lan') == 'allow', 'lan 允许');
+ok(verdict('wan') == 'deny', 'wan 拒绝');
+ok(verdict('wan6') == 'deny', 'wan6 拒绝');
+ok(verdict('wg0') == 'deny', 'wireguard 接口拒绝（非本地二层）');
+ok(verdict('guest') == 'allow', 'guest 因已被现有无线接口使用而允许');
+ok(verdict('iot') == 'unknown', '无法判定时为 unknown（前端应禁选）');
+
+let wan = find(n.value.networks, x => x.name == 'wan');
+ok(length(wan.reasons) > 0, '拒绝时给出原因');
+
+printf('\n[status]\n');
+let s = invoke('status');
+ok(s.error == null, 'status 未报错');
+ok(length(s.value.radios) == 2, '状态汇总 2 个 radio');
+let s0 = find(s.value.radios, x => x.name == 'radio0');
+ok(length(s0.interfaces) == 2, '状态汇总含每接口');
+ok(s0.interfaces[0].section != null && s0.interfaces[0].ifname != null, '接口含 section 与 ifname');
+
+printf('\n[降级：ubus 不可用]\n');
+global.fixtures.statys = global.fixtures.status;
+delete global.fixtures.status;
+let bad = invoke('status');
+ok(bad.error != null, 'runtime 不可用时返回错误而非伪造成功');
+
+let degraded = invoke('interfaces');
+ok(degraded.error == null, 'runtime 不可用时 interfaces 仍可读配置');
+ok(degraded.value.status_ok == false, 'interfaces 明确标记 runtime 不可用');
+let dh = find(degraded.value.interfaces, x => x.section == 'default_radio0');
+ok(dh.runtime == null, 'runtime 缺失时不伪造运行时数据');
+ok(dh.ssid == 'Home-5G', '配置仍可读');
+
+printf('\n结果：%d 通过，%d 失败\n', passes, fails);
+exit(fails == 0 ? 0 : 1);

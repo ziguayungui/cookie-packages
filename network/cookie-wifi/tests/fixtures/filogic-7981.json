@@ -1,0 +1,39 @@
+{
+	"wireless": {
+		"radio0": { ".type": "wifi-device", "band": "5g", "channel": "36", "htmode": "HE80", "country": "CN", "txpower": "20", "disabled": "0" },
+		"radio1": { ".type": "wifi-device", "band": "2g", "channel": "6", "htmode": "HE20", "disabled": "0" },
+		"default_radio0": { ".type": "wifi-iface", "device": "radio0", "mode": "ap", "ssid": "Home-5G", "network": [ "lan" ], "encryption": "sae-mixed", "key": "secret-value", "disabled": "0" },
+		"default_radio1": { ".type": "wifi-iface", "device": "radio1", "mode": "ap", "ssid": "Home", "network": [ "lan" ], "encryption": "sae-mixed", "disabled": "0" },
+		"guest0": { ".type": "wifi-iface", "device": "radio0", "mode": "ap", "ssid": "Guest", "network": [ "guest" ], "encryption": "psk2", "disabled": "1" }
+	},
+	"network": {
+		"lan": { ".type": "interface", "proto": "static", "device": "br-lan" },
+		"wan": { ".type": "interface", "proto": "dhcp", "device": "eth1" },
+		"wan6": { ".type": "interface", "proto": "dhcpv6", "device": "eth1" },
+		"guest": { ".type": "interface", "proto": "static", "device": "br-guest" },
+		"wg0": { ".type": "interface", "proto": "wireguard" },
+		"iot": { ".type": "interface", "proto": "static" }
+	},
+	"firewall": {
+		"z_lan": { ".type": "zone", "name": "lan", "network": [ "lan", "guest" ] },
+		"z_wan": { ".type": "zone", "name": "wan", "network": [ "wan", "wan6" ] }
+	},
+	"status": {
+		"radio0": {
+			"up": true, "pending": false, "autostart": true, "disabled": false, "retry_setup_failed": false,
+			"config": { "channel": "36", "htmode": "HE80" },
+			"interfaces": [
+				{ "section": "default_radio0", "ifname": "phy0-ap0", "vlans": [], "stations": [ { "section": "sta1" }, { "section": "sta2" } ] },
+				{ "section": "guest0", "ifname": "phy0-ap1", "vlans": [], "stations": [] }
+			]
+		},
+		"radio1": {
+			"up": true, "pending": false, "autostart": true, "disabled": false, "retry_setup_failed": false,
+			"config": { "channel": "6", "htmode": "HE20" },
+			"interfaces": [
+				{ "section": "default_radio1", "ifname": "phy1-ap0", "vlans": [], "stations": [ { "section": "sta3" } ] }
+			]
+		}
+	},
+	"iwinfo_devices": [ "phy0-ap0", "phy1-ap0" ]
+}
