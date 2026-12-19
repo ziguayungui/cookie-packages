@@ -10,7 +10,7 @@ modify wireless configuration.
 
 | Binary package | Contents | Dependencies |
 | --- | --- | --- |
-| `wifi-manager` | `rpcd` ucode backend, ubus object `wifi.manager` | `rpcd`, `rpcd-mod-ucode`, `rpcd-mod-iwinfo`, `ucode-mod-{ubus,uci,fs}` |
+| `wifi-manager` | `rpcd` ucode backend, ubus object `wifi.manager` | `rpcd`, `rpcd-mod-ucode`, `rpcd-mod-iwinfo`, `ucode-mod-{ubus,uci,fs,uloop}` |
 | `wifi-manager-ui` | Static self-check page at `/wifi-manager/` and minimal read-only ACL | `wifi-manager`, `uhttpd` |
 
 Install `wifi-manager` alone when another frontend or project owns the UI and
@@ -50,8 +50,8 @@ make package/wifi-manager/compile V=s
 make package/wifi-manager-ui/compile V=s
 ```
 
-The 25.12 build produces `wifi-manager-0.1.0-r1.apk` and
-`wifi-manager-ui-0.1.0-r1.apk` as `noarch` packages.
+The 25.12 build produces `wifi-manager-0.1.0-r4.apk` and
+`wifi-manager-ui-0.1.0-r4.apk` as `noarch` packages.
 
 Target images supplied by the maintainers use OpenWrt 25.12 and APK; verify the
 package output with the matching target SDK. No Node.js runtime is needed on
@@ -65,7 +65,7 @@ The ucode interpreter must support `-L` and `-F`:
 UCODE=/path/to/ucode sh tests/run.sh
 ```
 
-Tests use stubs for `fs`, `uci` and `ubus`, with a dual-band dual-radio fixture.
+Tests use stubs for `fs`, `uci`, `ubus` and `uloop`, with a dual-band dual-radio fixture. The current suite has 44 checks.
 They cover section-to-runtime mapping, Network eligibility and degraded behavior
 when `network.wireless status` is unavailable.
 
@@ -88,4 +88,13 @@ read wireless keys.
   is enabled.
 - In ucode, `for (let x in array)` iterates values, not indexes. Errors use
   `die()` rather than `throw`.
+- rpcd ucode handlers run inside the ubus event loop. Never use synchronous
+  `ubus.call()` in a handler: it blocks the event loop. Use `req.defer()` for the
+  request ticket and `ubus.defer()` for nested calls, then finish with
+  `req.reply()`. `req.error()` takes only a numeric status code.
+- `ubus.defer()` returns `null` without calling its callback when the object is
+  unavailable. On devices without a wireless subsystem, `network.wireless` is
+  absent; the API reports `ok: false` and an error instead of fabricating state.
+- rpcd `reload` does not replace already-registered ucode plugins. The package
+  post-install/uninstall scripts restart rpcd so updates actually load.
 - The bundled page is a bring-up self-check, not the final frontend.

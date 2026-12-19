@@ -14,7 +14,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=wifi-manager
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=1
+PKG_RELEASE:=4
 
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=Wi-Fi Manager maintainers
@@ -27,7 +27,7 @@ define Package/wifi-manager
   TITLE:=Wi-Fi management API (rpcd/ubus)
   URL:=https://github.com/ziguayungui/cookie-packages
   DEPENDS:=+rpcd +rpcd-mod-ucode +rpcd-mod-iwinfo \
-	+ucode-mod-ubus +ucode-mod-uci +ucode-mod-fs
+	+ucode-mod-ubus +ucode-mod-uci +ucode-mod-fs +ucode-mod-uloop
   PKGARCH:=all
 endef
 
@@ -60,13 +60,13 @@ endef
 
 define Package/wifi-manager/postinst
 #!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd reload
+[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd restart
 exit 0
 endef
 
 define Package/wifi-manager/prerm
 #!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd reload
+[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd restart
 exit 0
 endef
 
@@ -79,13 +79,13 @@ endef
 
 define Package/wifi-manager-ui/postinst
 #!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd reload
+[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd restart
 exit 0
 endef
 
 define Package/wifi-manager-ui/prerm
 #!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd reload
+[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd restart
 exit 0
 endef
 

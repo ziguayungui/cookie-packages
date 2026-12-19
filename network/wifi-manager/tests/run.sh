@@ -21,6 +21,7 @@ mkdir -p "$tmp/lib"
 cp "$here/mock/fs.uc"    "$tmp/lib/fs.uc"
 cp "$here/mock/uci.uc"   "$tmp/lib/uci.uc"
 cp "$here/mock/ubus.uc"  "$tmp/lib/ubus.uc"
+cp "$here/mock/uloop.uc" "$tmp/lib/uloop.uc"
 cp "$root/backend/rpcd/ucode/wifi.manager.uc" "$tmp/lib/wifi_manager.uc"
 
 "$UCODE" -L "$tmp/lib" -F "fixtures=$here/fixtures/filogic-7981.json" "$here/run.uc"

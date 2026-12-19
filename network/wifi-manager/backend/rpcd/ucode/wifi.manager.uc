@@ -10,7 +10,8 @@
 // rpcd 约定（按 rpcd 源码 ucode.c 核对）：
 //   - 脚本返回值即签名：{ '<ubus对象>': { '<方法>': { args: {...}, call: fn } } }
 //   - args 的 ucode 类型决定 blobmsg 类型（boolean→int8、integer→int32/64、object→table…）
-//   - call(req) 中可用 req.args / req.info / req.reply(obj) / req.error(code, msg)
+//   - 异步方法用 req.defer() 拿到 deferred 凭据，实际完成时调用 req.reply(obj)；
+//     req.error(code) 只接受一个状态码参数。
 //   - 依赖 ucode-mod-ubus、ucode-mod-uci、ucode-mod-fs（目标镜像已内置）
 
 'use strict';
@@ -18,6 +19,7 @@
 const fs = require('fs');
 const uci = require('uci');
 const ubus = require('ubus').connect();
+const uloop = require('uloop');
 
 const WIRELESS = 'wireless';
 const WIRELESS_FILE = '/etc/config/wireless';
@@ -26,19 +28,70 @@ const WIRELESS_FILE = '/etc/config/wireless';
 const NETWORK_ALLOWLIST = {};
 
 /**
- * 调用 ubus 并把异常转成结果对象，避免单个子系统故障导致整个方法失败。
+ * 异步调用 ubus。rpcd 的 ucode 插件运行在 ubus 事件循环中，不能用同步
+ * ubus.call() 等待结果（会卡住处理请求）。ubus.defer() 返回 deferred
+ * resource，rpcd 会等待回调里的 req.reply()。
  */
-function ubus_call(object, method, data) {
-	let res = null;
+function call_async(object, method, data, cb) {
+	let done = false;
+
+	function finish(code, result, err) {
+		if (done)
+			return;
+
+		done = true;
+		cb(code, result, err ?? null);
+	}
 
 	try {
-		res = ubus.call({ object: object, method: method, data: data ?? {} });
+		let deferred = ubus.defer({
+			object: object,
+			method: method,
+			data: data ?? {},
+			cb: finish
+		});
+
+		/*
+		 * ucode-mod-ubus returns null (without throwing or invoking cb) when
+		 * the target object/method cannot be resolved, e.g. network.wireless
+		 * on a device without a wireless subsystem.
+		 */
+		if (deferred == null) {
+			/* 必须在当前 handler 返回后再回调，避免 req.defer 竞态 */
+			uloop.timer(0, function() {
+				finish(-1, null, `ubus object or method unavailable: ${object}.${method}`);
+			});
+		}
+
+		return deferred;
 	}
 	catch (e) {
-		return { ok: false, error: `${e}` };
+		uloop.timer(0, function() {
+			finish(-1, null, `${e}`);
+		});
+		return null;
 	}
+}
 
-	return { ok: true, data: res };
+function call_error(code, err) {
+	if (err != null)
+		return err;
+
+	return code == 0 ? null : `ubus error ${code}`;
+}
+
+/**
+ * iwinfo devices returns { devices: [ ... ] }. Accept a bare array as well
+ * so the normalized output stays stable across ucode-mod-ubus versions.
+ */
+function iwinfo_device_list(data) {
+	if (type(data) == 'array')
+		return data;
+
+	if (type(data) == 'object' && type(data.devices) == 'array')
+		return data.devices;
+
+	return [];
 }
 
 /**
@@ -87,17 +140,19 @@ function read_wireless() {
 }
 
 /**
- * 网络运行时状态（netifd/wireless.c 核对）：
- *   { '<radio>': { up, pending, autostart, disabled, retry_setup_failed, config, interfaces: [
- *        { section, ifname, config, vlans: [], stations: [] } ] } }
+ * 把 network.wireless status 的异步响应归一化。字段来源见 netifd/wireless.c。
  */
-function wireless_status() {
-	let r = ubus_call('network.wireless', 'status');
+function status_from_response(code, data, err) {
+	if (err != null)
+		return { ok: false, error: err, radios: {} };
 
-	if (!r.ok || type(r.data) !== 'object')
-		return { ok: false, error: r.ok ? 'unexpected status payload' : r.error, radios: {} };
+	if (code != 0)
+		return { ok: false, error: `ubus error ${code}`, radios: {} };
 
-	return { ok: true, radios: r.data };
+	if (type(data) !== 'object')
+		return { ok: false, error: 'unexpected status payload', radios: {} };
+
+	return { ok: true, radios: data };
 }
 
 /**
@@ -156,14 +211,6 @@ function is_wifi_iface(sec) {
 
 function is_wifi_device(sec) {
 	return sec['.type'] === 'wifi-device';
-}
-
-/**
- * iwinfo 能力查询。只用已核对存在的方法；驱动不支持时返回空/错误，不伪造数据。
- */
-function iwinfo_devices() {
-	let r = ubus_call('iwinfo', 'devices');
-	return r.ok ? (r.data ?? []) : [];
 }
 
 /**
@@ -273,14 +320,31 @@ const methods = {
 				if (is_wifi_iface(wl[k]))
 					push(ifaces, k);
 
-			req.reply({
+			let base = {
 				revision: config_revision(),
-				iwinfo_devices: iwinfo_devices(),
-				wireless_status: ubus_call('network.wireless', 'status'),
 				uci_wireless_sections: map(keys(wl), k => `${k}:${wl[k]['.type']}`),
-				wifi_iface_sections: ifaces,
-				iwinfo_object: ubus_call('ubus', 'list', { name: 'iwinfo' })
+				wifi_iface_sections: ifaces
+			};
+			let ticket = req.defer();
+
+			call_async('network.wireless', 'status', {}, function(sc, sd, se) {
+				base.wireless_status = {
+					code: sc,
+					data: sd ?? null,
+					error: call_error(sc, se)
+				};
+
+				call_async('iwinfo', 'devices', {}, function(ic, id, ie) {
+					base.iwinfo_devices = {
+						code: ic,
+						data: id ?? null,
+						error: call_error(ic, ie)
+					};
+					req.reply(base);
+				});
 			});
+
+			return ticket;
 		}
 	},
 
@@ -289,46 +353,56 @@ const methods = {
 		args: {},
 		call: function(req) {
 			let wl = read_wireless();
-			let st = wireless_status();
-			let list = [];
+			let ticket = req.defer();
 
-			for (let name in wl) {
-				let sec = wl[name];
+			call_async('network.wireless', 'status', {}, function(sc, sd, se) {
+				let st = status_from_response(sc, sd, se);
 
-				if (!is_wifi_device(sec))
-					continue;
+				call_async('iwinfo', 'devices', {}, function(ic, id, ie) {
+					let list = [];
 
-				let ifaces = [];
+					for (let name in wl) {
+						let sec = wl[name];
 
-				for (let k in wl) {
-					if (is_wifi_iface(wl[k]) && wl[k].device === name)
-						push(ifaces, {
-							section: k,
-							ssid: wl[k].ssid ?? null,
-							disabled: wl[k].disabled === '1'
+						if (!is_wifi_device(sec))
+							continue;
+
+						let ifaces = [];
+
+						for (let k in wl) {
+							if (is_wifi_iface(wl[k]) && wl[k].device === name)
+								push(ifaces, {
+									section: k,
+									ssid: wl[k].ssid ?? null,
+									disabled: wl[k].disabled === '1'
+								});
+						}
+
+						push(list, {
+							name: name,
+							band: sec.band ?? sec.hwmode ?? null,
+							channel: sec.channel ?? null,
+							htmode: sec.htmode ?? null,
+							country: sec.country ?? null,
+							txpower: sec.txpower ?? null,
+							disabled: sec.disabled === '1',
+							interfaces: ifaces,
+							runtime: st.ok ? radio_runtime(st.radios, name) : null
 						});
-				}
+					}
 
-				push(list, {
-					name: name,
-					band: sec.band ?? sec.hwmode ?? null,
-					channel: sec.channel ?? null,
-					htmode: sec.htmode ?? null,
-					country: sec.country ?? null,
-					txpower: sec.txpower ?? null,
-					disabled: sec.disabled === '1',
-					interfaces: ifaces,
-					runtime: st.ok ? radio_runtime(st.radios, name) : null
+					req.reply({
+						revision: config_revision(),
+						status_ok: st.ok,
+						status_error: st.ok ? null : st.error,
+						iwinfo_devices: ic == 0 ? iwinfo_device_list(id) : [],
+						iwinfo_error: call_error(ic, ie),
+						radios: list
+					});
 				});
-			}
-
-			req.reply({
-				revision: config_revision(),
-				status_ok: st.ok,
-				status_error: st.ok ? null : st.error,
-				iwinfo_devices: iwinfo_devices(),
-				radios: list
 			});
+
+			return ticket;
 		}
 	},
 
@@ -337,49 +411,55 @@ const methods = {
 		args: {},
 		call: function(req) {
 			let wl = read_wireless();
-			let st = wireless_status();
-			let rt = st.ok ? runtime_by_section(st.radios) : {};
-			let list = [];
-			let users = {};
+			let ticket = req.defer();
 
-			for (let k in wl) {
-				let sec = wl[k];
+			call_async('network.wireless', 'status', {}, function(sc, sd, se) {
+				let st = status_from_response(sc, sd, se);
+				let rt = st.ok ? runtime_by_section(st.radios) : {};
+				let list = [];
+				let users = {};
 
-				if (!is_wifi_iface(sec))
-					continue;
+				for (let k in wl) {
+					let sec = wl[k];
 
-				for (let n in (sec.network ?? []))
-					users[n] = true;
+					if (!is_wifi_iface(sec))
+						continue;
 
-				push(list, {
-					section: k,
-					ssid: sec.ssid ?? null,
-					device: sec.device ?? null,
-					mode: sec.mode ?? null,
-					network: sec.network ?? [],
-					encryption: sec.encryption ?? null,
-					hidden: sec.hidden === '1',
-					disabled: sec.disabled === '1',
-					key_present: (sec.key != null && sec.key !== ''),
-					runtime: rt[k] ?? null
+					for (let n in (sec.network ?? []))
+						users[n] = true;
+
+					push(list, {
+						section: k,
+						ssid: sec.ssid ?? null,
+						device: sec.device ?? null,
+						mode: sec.mode ?? null,
+						network: sec.network ?? [],
+						encryption: sec.encryption ?? null,
+						hidden: sec.hidden === '1',
+						disabled: sec.disabled === '1',
+						key_present: (sec.key != null && sec.key !== ''),
+						runtime: rt[k] ?? null
+					});
+				}
+
+				let nets = read_networks(users);
+
+				req.reply({
+					revision: config_revision(),
+					status_ok: st.ok,
+					status_error: st.ok ? null : st.error,
+					interfaces: list,
+					networks: nets.networks,
+					networks_ok: nets.ok,
+					networks_error: nets.ok ? null : nets.error
 				});
-			}
-
-			let nets = read_networks(users);
-
-			req.reply({
-				revision: config_revision(),
-				status_ok: st.ok,
-				status_error: st.ok ? null : st.error,
-				interfaces: list,
-				networks: nets.networks,
-				networks_ok: nets.ok,
-				networks_error: nets.ok ? null : nets.error
 			});
+
+			return ticket;
 		}
 	},
 
-	/* Network 列表与可关联性 */
+	/* Network 列表与可关联性（只读 UCI，不依赖 ubus） */
 	networks: {
 		args: {},
 		call: function(req) {
@@ -397,11 +477,11 @@ const methods = {
 			let nets = read_networks(users);
 
 			if (!nets.ok) {
-				req.error(5, `network config unavailable: ${nets.error}`);
+				req.reply({ ok: false, error: `network config unavailable: ${nets.error}`, networks: [] });
 				return;
 			}
 
-			req.reply({ networks: nets.networks });
+			req.reply({ ok: true, networks: nets.networks });
 		}
 	},
 
@@ -409,38 +489,45 @@ const methods = {
 	status: {
 		args: {},
 		call: function(req) {
-			let st = wireless_status();
+			let ticket = req.defer();
 
-			if (!st.ok) {
-				req.error(5, `wireless status unavailable: ${st.error}`);
-				return;
-			}
+			call_async('network.wireless', 'status', {}, function(sc, sd, se) {
+				let st = status_from_response(sc, sd, se);
+				let revision = config_revision();
 
-			let radios = [];
+				if (!st.ok) {
+					req.reply({ ok: false, error: `wireless status unavailable: ${st.error}`, revision: revision, radios: [] });
+					return;
+				}
 
-			for (let name in st.radios) {
-				let r = st.radios[name];
+				let radios = [];
 
-				if (type(r) !== 'object')
-					continue;
+				for (let name in st.radios) {
+					let r = st.radios[name];
 
-				push(radios, {
-					name: name,
-					up: r.up === true,
-					pending: r.pending === true,
-					disabled: r.disabled === true,
-					retry_setup_failed: r.retry_setup_failed === true,
-					interfaces: map(r.interfaces ?? [], it => {
-						return {
-							section: it.section ?? null,
-							ifname: it.ifname ?? null,
-							stations: length(it.stations ?? [])
-						};
-					})
-				});
-			}
+					if (type(r) !== 'object')
+						continue;
 
-			req.reply({ revision: config_revision(), radios: radios });
+					push(radios, {
+						name: name,
+						up: r.up === true,
+						pending: r.pending === true,
+						disabled: r.disabled === true,
+						retry_setup_failed: r.retry_setup_failed === true,
+						interfaces: map(r.interfaces ?? [], it => {
+							return {
+								section: it.section ?? null,
+								ifname: it.ifname ?? null,
+								stations: length(it.stations ?? [])
+							};
+						})
+					});
+				}
+
+				req.reply({ ok: true, revision: revision, radios: radios });
+			});
+
+			return ticket;
 		}
 	}
 };

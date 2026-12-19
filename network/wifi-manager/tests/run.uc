@@ -37,12 +37,13 @@ let api = plugin['wifi.manager'];
 
 ok(type(api) == 'object', '插件返回 wifi.manager 对象');
 
-// 受 rpcd 调用的 req 形状：args / info / reply / error
+// 受 rpcd 调用的 req 形状：args / info / defer / reply / error
 function invoke(method, args) {
 	let captured = { value: null, error: null };
 	let req = {
 		args: args ?? {},
 		info: { acl: {}, object: { name: 'wifi.manager' }, method: method },
+		defer: function() { return { 'mock.deferred': true }; },
 		reply: function(o) { captured.value = o; },
 		error: function(code, msg) { captured.error = { code: code, msg: msg }; }
 	};
@@ -57,6 +58,7 @@ let r = invoke('radios');
 ok(r.error == null, 'radios 未报错');
 ok(length(r.value.radios) == 2, '识别 2 个 wifi-device');
 ok(r.value.status_ok == true, 'runtime status 可用');
+ok(length(r.value.iwinfo_devices) == 2, 'iwinfo devices 响应被归一化为数组');
 
 let r0 = find(r.value.radios, x => x.name == 'radio0');
 ok(r0 != null, '包含 radio0');
@@ -115,7 +117,15 @@ printf('\n[降级：ubus 不可用]\n');
 global.fixtures.statys = global.fixtures.status;
 delete global.fixtures.status;
 let bad = invoke('status');
-ok(bad.error != null, 'runtime 不可用时返回错误而非伪造成功');
+ok(bad.error == null, 'runtime 不可用时 status 仍返回结构化结果');
+ok(bad.value.ok == false, 'status 明确标记失败而非伪造成功');
+ok(length(bad.value.radios) == 0, 'status 失败时 radios 为空');
+
+let probe_degraded = invoke('_probe');
+ok(probe_degraded.error == null, 'runtime 不可用时 _probe 仍返回诊断');
+ok(probe_degraded.value.wireless_status.code == -1, '_probe 记录 wireless status 不可用');
+ok(probe_degraded.value.wireless_status.error != null, '_probe 给出 wireless status 错误信息');
+ok(probe_degraded.value.iwinfo_devices.code == 0, '_probe 仍返回 iwinfo 查询结果');
 
 let degraded = invoke('interfaces');
 ok(degraded.error == null, 'runtime 不可用时 interfaces 仍可读配置');

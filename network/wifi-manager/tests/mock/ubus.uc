@@ -1,23 +1,30 @@
-// 测试用 ubus 桩：按 fixture 返回 network.wireless status / iwinfo devices
+// 测试用 ubus 桩：按 fixture 模拟 ubus.defer 的异步回调约定
 return {
 	connect: function() {
 		return {
-			call: function(opts) {
+			defer: function(opts) {
 				let f = global.fixtures ?? {};
+				let code = 0;
+				let data = null;
 
 				if (opts.object == 'network.wireless' && opts.method == 'status') {
+					/* 与真实 ucode-mod-ubus 一致：对象不存在时返回 null 且不调用 cb */
 					if (f.status == null)
-						die('mock: ubus unavailable');
-					return f.status;
+						return null;
+
+					data = f.status;
+				}
+				else if (opts.object == 'iwinfo' && opts.method == 'devices') {
+					data = f.iwinfo_devices ?? { devices: [] };
+				}
+				else {
+					code = 5;
 				}
 
-				if (opts.object == 'iwinfo' && opts.method == 'devices')
-					return f.iwinfo_devices ?? [];
+				if (opts.cb)
+					opts.cb(code, data);
 
-				if (opts.object == 'ubus' && opts.method == 'list')
-					return { 'iwinfo': {} };
-
-				die(sprintf('mock: unsupported call %s.%s', opts.object, opts.method));
+				return { 'mock.deferred': true };
 			}
 		};
 	}
