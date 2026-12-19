@@ -7,6 +7,7 @@
 		"guest0": { ".type": "wifi-iface", "device": "radio0", "mode": "ap", "ssid": "Guest", "network": [ "guest" ], "encryption": "psk2", "disabled": "1" }
 	},
 	"network": {
+		"loopback": { ".type": "interface", "proto": "static", "device": "lo" },
 		"lan": { ".type": "interface", "proto": "static", "device": "br-lan" },
 		"wan": { ".type": "interface", "proto": "dhcp", "device": "eth1" },
 		"wan6": { ".type": "interface", "proto": "dhcpv6", "device": "eth1" },

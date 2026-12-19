@@ -227,6 +227,9 @@ function network_eligibility(name, sec, zone_of, wifi_users) {
 	if (name === 'wan' || name === 'wan6')
 		push(reasons, 'WAN 角色接口');
 
+	if (name == 'loopback' || sec.device == 'lo')
+		push(reasons, '回环接口');
+
 	if (zone === 'wan')
 		push(reasons, '属于 wan 防火墙区域');
 

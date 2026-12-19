@@ -95,6 +95,7 @@ function verdict(name) {
 	return e ? e.eligibility : 'missing';
 }
 
+ok(verdict('loopback') == 'deny', 'loopback 拒绝');
 ok(verdict('lan') == 'allow', 'lan 允许');
 ok(verdict('wan') == 'deny', 'wan 拒绝');
 ok(verdict('wan6') == 'deny', 'wan6 拒绝');

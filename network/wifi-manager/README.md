@@ -50,8 +50,8 @@ make package/wifi-manager/compile V=s
 make package/wifi-manager-ui/compile V=s
 ```
 
-The 25.12 build produces `wifi-manager-0.1.0-r4.apk` and
-`wifi-manager-ui-0.1.0-r4.apk` as `noarch` packages.
+The 25.12 build produces `wifi-manager-0.1.0-r5.apk` and
+`wifi-manager-ui-0.1.0-r5.apk` as `noarch` packages.
 
 Target images supplied by the maintainers use OpenWrt 25.12 and APK; verify the
 package output with the matching target SDK. No Node.js runtime is needed on
