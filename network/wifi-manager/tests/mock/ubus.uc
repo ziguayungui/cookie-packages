@@ -24,6 +24,12 @@ return {
 				else if (opts.object == 'iwinfo' && opts.method == 'freqlist') {
 					data = (f.iwinfo_freqlist ?? {})[opts.data?.device] ?? { results: [] };
 				}
+				else if (opts.object == 'iwinfo' && opts.method == 'txpowerlist') {
+					data = (f.iwinfo_txpowerlist ?? {})[opts.data?.device] ?? { results: [] };
+				}
+				else if (opts.object == 'iwinfo' && opts.method == 'countrylist') {
+					data = (f.iwinfo_countrylist ?? {})[opts.data?.device] ?? { results: [] };
+				}
 				else if (opts.object == 'network' && opts.method == 'reload') {
 					data = {};
 				}

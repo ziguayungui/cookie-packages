@@ -17,6 +17,7 @@ const router = useRouter()
 const dialogOpen = ref(false)
 const editingSection = ref(null)
 const saving = ref(false)
+const modalError = ref('')
 const form = reactive({
   device: '',
   ssid: '',
@@ -62,11 +63,13 @@ function resetForm() {
 
 function openCreate() {
   editingSection.value = null
+  modalError.value = ''
   resetForm()
   dialogOpen.value = true
 }
 
 function openEdit(it) {
+  modalError.value = ''
   editingSection.value = it.section
   form.device = it.device || state.radios[0]?.name || ''
   form.ssid = it.ssid || ''
@@ -85,7 +88,10 @@ function closeDialog() {
 function validate() {
   const n = new TextEncoder().encode(form.ssid).length
   if (n < 1 || n > 32) return 'SSID 长度必须为 1–32 字节'
-  if (/[\r\n\t]/.test(form.ssid)) return 'SSID 不能包含换行或制表符'
+  for (let i = 0; i < form.ssid.length; i++) {
+    const code = form.ssid.charCodeAt(i)
+    if (code < 32 || code === 127) return 'SSID 不能包含控制字符'
+  }
   if (!form.device) return '请选择 Radio'
   if (!form.network) return '请选择要关联的 Network'
   if (form.encryption !== 'none') {
@@ -100,11 +106,12 @@ function validate() {
 async function save() {
   const invalid = validate()
   if (invalid) {
-    state.error = invalid
+    modalError.value = invalid
     return
   }
 
   saving.value = true
+  modalError.value = ''
   state.error = ''
   try {
     const params = {
@@ -129,6 +136,8 @@ async function save() {
     if (result) {
       form.key = ''
       dialogOpen.value = false
+    } else {
+      modalError.value = state.error || '操作失败，请检查输入'
     }
   } finally {
     saving.value = false
@@ -234,9 +243,13 @@ async function remove(it) {
             <button class="text-2xl leading-none text-gray-400" :disabled="saving" @click="closeDialog">×</button>
           </div>
 
+          <input type="text" name="username" autocomplete="username" :value="state.username" class="hidden" readonly tabindex="-1" aria-hidden="true" />
+
           <FormField label="所属 Radio">
             <select v-model="form.device" class="w-full rounded-sm border border-gray-300 bg-white px-3 py-2 dark:border-slate-600 dark:bg-slate-800">
-              <option v-for="r in state.radios" :key="r.name" :value="r.name">{{ radioLabel(r.name) }}</option>
+              <option v-for="r in state.radios" :key="r.name" :value="r.name" :disabled="!editingSection && r.disabled">
+                {{ radioLabel(r.name) }}{{ r.disabled ? '（已禁用，请先启用）' : '' }}
+              </option>
             </select>
           </FormField>
 
@@ -278,6 +291,10 @@ async function remove(it) {
               <input v-model="form.disabled" type="checkbox" class="h-4 w-4 rounded border-gray-300" />
               暂不启用
             </label>
+          </div>
+
+          <div v-if="modalError" class="mb-4 rounded-sm bg-red-100 p-3 text-sm text-red-800 dark:bg-red-950/50 dark:text-red-200">
+            {{ modalError }}
           </div>
 
           <div class="flex justify-end gap-2">

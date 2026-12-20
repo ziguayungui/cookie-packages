@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { mdiRefresh, mdiPencil, mdiAlertCircle } from '@mdi/js'
 import LayoutAuthenticated from '@/layouts/LayoutAuthenticated.vue'
@@ -14,6 +14,7 @@ import { state, refresh, runMutation } from '@/state.js'
 const router = useRouter()
 const editing = ref(null)
 const saving = ref(false)
+const modalError = ref('')
 const form = reactive({ channel: '', htmode: '', disabled: false })
 
 onMounted(async () => {
@@ -25,6 +26,7 @@ const caps = computed(() => (editing.value ? state.capabilities[editing.value.na
 
 function openEdit(radio) {
   const c = state.capabilities[radio.name] || null
+  modalError.value = ''
   editing.value = radio
   form.channel = String(radio.channel || c?.info?.channel || '')
   form.htmode = radio.htmode || c?.info?.htmode || ''
@@ -38,6 +40,7 @@ function closeEdit() {
 async function save() {
   if (!editing.value) return
   saving.value = true
+  modalError.value = ''
   try {
     const result = await runMutation(
       'set_radio',
@@ -51,6 +54,7 @@ async function save() {
       'Radio 配置已更新。',
     )
     if (result) editing.value = null
+    else modalError.value = state.error || '修改失败，请检查选项'
   } finally {
     saving.value = false
   }
@@ -59,21 +63,47 @@ async function save() {
 function channelOptions(radio) {
   const c = state.capabilities[radio.name]
   const list = (c?.channels || [])
-    .filter((ch) => !ch.restricted)
+    .filter((ch) => !ch.restricted && !ch.dfs)
     .map((ch) => ({ value: String(ch.channel), label: `${ch.channel}（${ch.mhz} MHz）` }))
   if (radio.channel && !list.some((o) => o.value === String(radio.channel))) {
-    list.unshift({ value: String(radio.channel), label: `${radio.channel}（当前）` })
+    list.unshift({ value: String(radio.channel), label: `${radio.channel}（当前${c?.channels?.find((x) => x.channel === Number(radio.channel))?.dfs ? '，DFS' : ''}）` })
   }
   if (!list.length) list.push({ value: '', label: '驱动未提供信道列表' })
   return list
 }
 
+function modeWidth(mode) {
+  if (mode.includes('160')) return 160
+  if (mode.includes('80')) return 80
+  if (mode.includes('40')) return 40
+  return 20
+}
+
+function channelSupportsMode(ch, mode) {
+  const flags = ch?.flags || []
+  const width = modeWidth(mode)
+  if (width === 40) return !(flags.includes('no_ht40+') && flags.includes('no_ht40-'))
+  if (width === 80) return !flags.includes('no_80mhz')
+  if (width === 160) return !flags.includes('no_160mhz')
+  return true
+}
+
 function htmodeOptions(radio) {
   const c = state.capabilities[radio.name]
-  const list = [...(c?.htmodes || [])]
+  const ch = c?.channels?.find((x) => String(x.channel) === String(form.channel))
+  const list = (c?.htmodes || []).filter((m) => !ch || channelSupportsMode(ch, m))
   if (radio.htmode && !list.includes(radio.htmode)) list.unshift(radio.htmode)
   return list
 }
+
+watch(
+  () => form.channel,
+  () => {
+    if (!editing.value) return
+    const opts = htmodeOptions(editing.value)
+    if (!opts.includes(form.htmode)) form.htmode = opts[0] || ''
+  },
+)
 </script>
 
 <template>
@@ -171,6 +201,10 @@ function htmodeOptions(radio) {
             <input v-model="form.disabled" type="checkbox" class="h-4 w-4 rounded border-gray-300" />
             禁用此 Radio
           </label>
+
+          <div v-if="modalError" class="mb-4 rounded-sm bg-red-100 p-3 text-sm text-red-800 dark:bg-red-950/50 dark:text-red-200">
+            {{ modalError }}
+          </div>
 
           <div class="flex justify-end gap-2">
             <BaseButton label="取消" color="whiteDark" :disabled="saving" @click="closeEdit" />

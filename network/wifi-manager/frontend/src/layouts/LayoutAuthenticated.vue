@@ -42,7 +42,7 @@ onMounted(() => {
   window.addEventListener('wm-auth-expired', onAuthExpired)
   refresh()
   timer = setInterval(() => {
-    if (state.authenticated && state.task) refresh({ silent: true })
+    if (state.authenticated && state.task?.phase === 'pending_confirm') refresh({ silent: true })
   }, 4000)
 })
 

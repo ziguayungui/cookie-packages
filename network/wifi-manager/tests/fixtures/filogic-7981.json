@@ -1,6 +1,6 @@
 {
 	"wireless": {
-		"radio0": { ".type": "wifi-device", "band": "5g", "channel": "36", "htmode": "HE80", "country": "CN", "txpower": "20", "disabled": "0" },
+		"radio0": { ".type": "wifi-device", "band": "2g", "channel": "1", "htmode": "HE20", "country": "CN", "txpower": "20", "disabled": "0" },
 		"radio1": { ".type": "wifi-device", "band": "2g", "channel": "6", "htmode": "HE20", "disabled": "0" },
 		"default_radio0": { ".type": "wifi-iface", "device": "radio0", "mode": "ap", "ssid": "Home-5G", "network": "lan", "encryption": "sae-mixed", "key": "secret-value", "disabled": "0" },
 		"default_radio1": { ".type": "wifi-iface", "device": "radio1", "mode": "ap", "ssid": "Home", "network": "lan", "encryption": "sae-mixed", "disabled": "0" },
@@ -49,10 +49,16 @@
 	"iwinfo_freqlist": {
 		"phy0-ap0": {
 			"results": [
-				{ "band": 2, "channel": 1, "mhz": 2412, "restricted": false, "active": true, "flags": [] },
+				{ "band": 2, "channel": 1, "mhz": 2412, "restricted": false, "active": true, "flags": [ "no_ht40-" ] },
 				{ "band": 2, "channel": 6, "mhz": 2437, "restricted": false, "active": false, "flags": [] },
 				{ "band": 2, "channel": 11, "mhz": 2462, "restricted": false, "active": false, "flags": [] }
 			]
 		}
+	},
+	"iwinfo_txpowerlist": {
+		"phy0-ap0": { "results": [ { "dbm": 1 }, { "dbm": 6 }, { "dbm": 11 }, { "dbm": 20 } ] }
+	},
+	"iwinfo_countrylist": {
+		"phy0-ap0": { "results": [ { "code": "00" }, { "code": "CN" }, { "code": "US" } ] }
 	}
 }

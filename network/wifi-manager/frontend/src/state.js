@@ -56,7 +56,8 @@ export function refresh(options = {}) {
       state.radios = radios.radios || []
       state.interfaces = interfaces.interfaces || []
       state.networks = networks.networks || []
-      state.task = status.task || radios.task || interfaces.task || networks.task || null
+      const task = status.task || radios.task || interfaces.task || networks.task || null
+      state.task = task ? { ...task, _receivedAt: Date.now() } : null
       state.loaded = true
 
       const caps = {}

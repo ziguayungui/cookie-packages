@@ -65,7 +65,7 @@ ok(r0 != null, '包含 radio0');
 ok(length(r0.interfaces) == 2, 'radio0 关联 2 个 wifi-iface');
 ok(r0.runtime.up == true, 'radio0 运行时 up');
 ok(r0.runtime.bss_count == 2, 'radio0 运行时 BSS 数 = 2');
-ok(r0.channel == '36', 'radio0 配置信道来自 UCI');
+ok(r0.channel == '1', 'radio0 配置信道来自 UCI');
 
 printf('\n[interfaces]\n');
 let i = invoke('interfaces');
@@ -127,6 +127,8 @@ ok(caps.error == null && caps.value.ok == true, 'capabilities 成功');
 ok(caps.value.ifname == 'phy0-ap0', 'capabilities 使用运行接口查询');
 ok(length(caps.value.htmodes) == 4, 'capabilities 返回 htmodes');
 ok(length(caps.value.channels) == 3, 'capabilities 返回 freqlist 信道');
+ok(length(caps.value.txpowers) == 4, 'capabilities 返回 txpowerlist');
+ok(length(caps.value.countries) == 3, 'capabilities 返回 countrylist');
 
 printf('\n[写入前校验]\n');
 let badssid = invoke('create_interface', { base_revision: 'x', device: 'radio0', ssid: '', network: 'lan', encryption: 'psk2', key: '12345678', hidden: false, disabled: false });
@@ -137,6 +139,32 @@ let badnet = invoke('create_interface', { base_revision: 'x', device: 'radio0', 
 ok(badnet.value.code == 'network_not_eligible', '拒绝关联 WAN');
 let badch = invoke('set_radio', { name: 'radio0', base_revision: 'x', channel: 200 });
 ok(badch.value.code == 'invalid_channel', '拒绝非法信道');
+let badchfor = invoke('set_radio', { name: 'radio0', base_revision: 'x', channel: 36 });
+ok(badchfor.value.code == 'invalid_channel_for_radio', '拒绝不属于该 Radio 的信道');
+let badmode = invoke('set_radio', { name: 'radio0', base_revision: 'x', htmode: 'HE80' });
+ok(badmode.value.code == 'invalid_htmode_for_radio', '拒绝驱动不支持的带宽');
+let badtp = invoke('set_radio', { name: 'radio0', base_revision: 'x', txpower: 21 });
+ok(badtp.value.code == 'invalid_txpower_for_radio', '拒绝驱动不支持的功率');
+let badcountry = invoke('set_radio', { name: 'radio0', base_revision: 'x', country: 'ZZ' });
+ok(badcountry.value.code == 'invalid_country_for_radio', '拒绝驱动不支持的国家码');
+let oldDisabled = global.fixtures.wireless.radio0.disabled;
+global.fixtures.wireless.radio0.disabled = '1';
+let radiodisabled = invoke('create_interface', { base_revision: 'x', device: 'radio0', ssid: 'NoRadio', network: 'lan', encryption: 'psk2', key: '12345678', hidden: false, disabled: false });
+ok(radiodisabled.value.code == 'radio_disabled', '禁止在禁用 Radio 上启用新接口');
+global.fixtures.wireless.radio0.disabled = oldDisabled;
+
+let oldWireless = global.fixtures.wireless;
+global.fixtures.wireless = { radio0: oldWireless.radio0, default_radio0: oldWireless.default_radio0 };
+let lastDelete = invoke('delete_interface', { section: 'default_radio0', base_revision: 'x' });
+ok(lastDelete.value.code == 'last_interface', '拒绝删除最后一个 Wi-Fi Interface');
+let manyInterfaces = { radio0: oldWireless.radio0 };
+for (let i = 0; i < 32; i++)
+	manyInterfaces['extra' + i] = { '.type': 'wifi-iface', '.name': 'extra' + i, 'device': 'radio0', 'mode': 'ap', 'ssid': 'x' + i, 'network': 'lan', 'encryption': 'none' };
+global.fixtures.wireless = manyInterfaces;
+let overLimit = invoke('create_interface', { base_revision: 'x', device: 'radio0', ssid: 'OverLimit', network: 'lan', encryption: 'none', key: '', hidden: false, disabled: false });
+ok(overLimit.value.code == 'interface_limit', '拒绝超过 32 个 Wi-Fi Interface 配置上限');
+global.fixtures.wireless = oldWireless;
+
 
 printf('\n[降级：ubus 不可用]\n');
 global.fixtures.statys = global.fixtures.status;

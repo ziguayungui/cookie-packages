@@ -22,6 +22,7 @@ const digest = require('digest');
 const ubus = require('ubus').connect();
 const uloop = require('uloop');
 
+
 const WIRELESS = 'wireless';
 const WIRELESS_FILE = '/etc/config/wireless';
 const PENDING_TIMEOUT = 60;
@@ -134,10 +135,19 @@ function task_summary() {
 	if (!activeTask)
 		return null;
 
+	let remaining = null;
+
+	if (activeTask.deadline != null) {
+		remaining = activeTask.deadline - time();
+		if (remaining < 0)
+			remaining = 0;
+	}
+
 	let t = {
 		id: activeTask.id,
 		phase: activeTask.phase,
-		deadline: activeTask.deadline ?? null
+		deadline: activeTask.deadline ?? null,
+		remaining: remaining
 	};
 
 	if (activeTask.error)
@@ -566,16 +576,12 @@ function interface_in_status(st, section) {
 
 function verify_interface(st, section, device, enabled, ssid) {
 	let r = radio_from_status(st, device);
-
-	if (!r || r.pending === true || r.retry_setup_failed === true)
-		return false;
-
 	let it = interface_in_status(st, section);
 
 	if (!enabled)
-		return it == null;
+		return it == null && (!r || (r.pending !== true && r.retry_setup_failed !== true));
 
-	if (!r.up || it == null)
+	if (!r || r.pending === true || r.retry_setup_failed === true || !r.up || it == null)
 		return false;
 
 	let cur = it.config?.ssid;
@@ -736,7 +742,75 @@ function timed_rollback(taskId) {
 	});
 }
 
-function run_mutation(req, base_revision, mutate) {
+function radio_interface_name(st, radio) {
+	let r = radio_from_status(st, radio);
+
+	if (!r)
+		return null;
+
+	for (let it in (r.interfaces ?? []))
+		if (it.ifname)
+			return it.ifname;
+
+	return null;
+}
+
+function radio_iwinfo_async(radio, cb) {
+	call_async('network.wireless', 'status', {}, function(sc, sd, se) {
+		try {
+			let st = status_from_response(sc, sd, se);
+			let ifname = st.ok ? radio_interface_name(st, radio) : null;
+
+			if (!ifname) {
+				cb(fail('radio_inactive', 'Radio 当前没有可用的运行接口'));
+				return;
+			}
+
+			call_async('iwinfo', 'info', { device: ifname }, function(ic, info, ie) {
+				if (ic != 0 || type(info) != 'object') {
+					cb(fail('iwinfo_failed', call_error(ic, ie) ?? '无法读取驱动运行状态'));
+					return;
+				}
+
+				cb({ ok: true, info: redact_secrets(info), ifname: ifname });
+			});
+		}
+		catch (e) {
+			cb(fail('iwinfo_failed', `${e}`));
+		}
+	});
+}
+
+function poll_info_verify(radio, predicate, remaining, interval, cb) {
+	radio_iwinfo_async(radio, function(res) {
+		let matched = false;
+
+		if (res.ok) {
+			try {
+				matched = predicate(res.info) === true;
+			}
+			catch (e) {
+				matched = false;
+			}
+		}
+
+		if (matched) {
+			cb({ ok: true });
+			return;
+		}
+
+		if (remaining <= 1) {
+			cb({ ok: false, error: res.ok ? '驱动运行状态未达到请求值' : res.error });
+			return;
+		}
+
+		uloop.timer(interval, function() {
+			poll_info_verify(radio, predicate, remaining - 1, interval, cb);
+		});
+	});
+}
+
+function run_mutation(req, base_revision, mutate, existingTicket) {
 	if (activeTask) {
 		req.reply(fail('busy', '已有配置任务正在执行', { task: task_summary() }));
 		return null;
@@ -783,11 +857,12 @@ function run_mutation(req, base_revision, mutate) {
 		deadline: null,
 		timer: null,
 		verify: m.verify,
+		post_verify: m.post_verify ?? null,
 		result: m.result ?? {}
 	};
 	activeTask = task;
 
-	let ticket = req.defer();
+	let ticket = existingTicket ?? req.defer();
 
 	reload_network(function(ok, err) {
 		if (!ok) {
@@ -805,20 +880,39 @@ function run_mutation(req, base_revision, mutate) {
 				return;
 			}
 
-			task.phase = 'pending_confirm';
-			task.deadline = time() + PENDING_TIMEOUT;
-			task.timer = uloop.timer(PENDING_TIMEOUT * 1000, function() {
-				timed_rollback(task.id);
-			});
+			function succeed() {
+				task.phase = 'pending_confirm';
+				task.deadline = time() + PENDING_TIMEOUT;
+				task.timer = uloop.timer(PENDING_TIMEOUT * 1000, function() {
+					timed_rollback(task.id);
+				});
 
-			req.reply({
-				ok: true,
-				status: 'pending_confirm',
-				task: task.id,
-				timeout: PENDING_TIMEOUT,
-				deadline: task.deadline,
-				revision: task.written_revision,
-				result: task.result
+				req.reply({
+					ok: true,
+					status: 'pending_confirm',
+					task: task.id,
+					timeout: PENDING_TIMEOUT,
+					deadline: task.deadline,
+					revision: task.written_revision,
+					result: task.result
+				});
+			}
+
+			if (!task.post_verify) {
+				succeed();
+				return;
+			}
+
+			let post = task.post_verify;
+			post(v.state, function(pv) {
+				if (!pv.ok) {
+					rollback_after_failure(task, `驱动运行状态验证失败：${pv.error}`, function(res) {
+						req.reply(res);
+					});
+					return;
+				}
+
+				succeed();
 			});
 		});
 	});
@@ -826,15 +920,44 @@ function run_mutation(req, base_revision, mutate) {
 	return ticket;
 }
 
-function radio_interface_name(st, radio) {
-	let r = radio_from_status(st, radio);
+function is_dfs_channel(band, channel) {
+	return band == 5 && ((channel >= 52 && channel <= 64) || (channel >= 100 && channel <= 144));
+}
 
-	if (!r)
-		return null;
+function hash_flag(flags, name) {
+	for (let f in (flags ?? []))
+		if (f == name)
+			return true;
 
-	for (let it in (r.interfaces ?? []))
-		if (it.ifname)
-			return it.ifname;
+	return false;
+}
+
+function htmode_width(mode) {
+	if (index(mode, '160') >= 0) return 160;
+	if (index(mode, '80') >= 0) return 80;
+	if (index(mode, '40') >= 0) return 40;
+	return 20;
+}
+
+function channel_supports_htmode(ch, htmode) {
+	let width = htmode_width(htmode);
+
+	if (width == 40)
+		return !(hash_flag(ch.flags, 'no_ht40+') && hash_flag(ch.flags, 'no_ht40-'));
+
+	if (width == 80)
+		return !hash_flag(ch.flags, 'no_80mhz');
+
+	if (width == 160)
+		return !hash_flag(ch.flags, 'no_160mhz');
+
+	return true;
+}
+
+function find_cap_channel(channels, channel) {
+	for (let ch in (channels ?? []))
+		if (ch.channel == channel)
+			return ch;
 
 	return null;
 }
@@ -866,20 +989,47 @@ function capabilities_async(radio, cb) {
 							band: f.band,
 							restricted: f.restricted === true,
 							active: f.active === true,
+							dfs: is_dfs_channel(f.band, f.channel),
 							flags: f.flags ?? []
 						});
 				}
 
-				cb({
-					ok: true,
-					radio: radio,
-					ifname: ifname,
-					revision: config_revision(),
-					info: redact_secrets(info),
-					htmodes: info.htmodes ?? [],
-					hwmodes: info.hwmodes ?? [],
-					channels: channels,
-					freqlist_error: call_error(fc, fe)
+				call_async('iwinfo', 'txpowerlist', { device: ifname }, function(tc, tl, te) {
+					let txpowers = [];
+
+					if (tc == 0 && type(tl) == 'object' && type(tl.results) == 'array') {
+						for (let item in tl.results)
+							if (type(item.dbm) == 'int' || type(item.dbm) == 'double')
+								push(txpowers, item.dbm);
+					}
+
+					call_async('iwinfo', 'countrylist', { device: ifname }, function(cc, cl, ce) {
+						let countries = [];
+
+						if (cc == 0 && type(cl) == 'object' && type(cl.results) == 'array') {
+							for (let item in cl.results) {
+								let code = item.code ?? item.iso3166 ?? null;
+								if (type(code) == 'string')
+									push(countries, code);
+							}
+						}
+
+						cb({
+							ok: true,
+							radio: radio,
+							ifname: ifname,
+							revision: config_revision(),
+							info: redact_secrets(info),
+							htmodes: info.htmodes ?? [],
+							hwmodes: info.hwmodes ?? [],
+							channels: channels,
+							txpowers: txpowers,
+							countries: countries,
+							freqlist_error: call_error(fc, fe),
+							txpowerlist_error: call_error(tc, te),
+							countrylist_error: call_error(cc, ce)
+						});
+					});
 				});
 			});
 		});
@@ -1152,7 +1302,7 @@ const methods = {
 
 			let channel = null;
 
-			if (a.channel != null && a.channel != '') {
+			if (a.channel != null) {
 				let ch = int(a.channel);
 
 				if (ch < 1 || ch > 196) {
@@ -1187,11 +1337,11 @@ const methods = {
 
 			let txpower = null;
 
-			if (a.txpower != null && a.txpower != '') {
+			if (a.txpower != null) {
 				let tp = int(a.txpower);
 
-				if (tp < 1 || tp > 30) {
-					req.reply(fail('invalid_txpower', '发射功率必须在 1–30 dBm 之间'));
+				if (tp < 0 || tp > 30) {
+					req.reply(fail('invalid_txpower', '发射功率必须在 0–30 dBm 之间'));
 					return null;
 				}
 
@@ -1215,8 +1365,12 @@ const methods = {
 			}
 
 			let effDisabled = disabled != null ? disabled : (sec.disabled == '1');
+			let channelChanged = channel != null && `${channel}` != `${sec.channel ?? ''}`;
+			let htmodeChanged = htmode != null && htmode != (sec.htmode ?? '');
+			let txpowerChanged = txpower != null && `${txpower}` != `${sec.txpower ?? ''}`;
+			let countryChanged = country != null && country != (sec.country ?? '');
 
-			return run_mutation(req, a.base_revision, function(current) {
+			function applyRadio(current) {
 				return mutate_wireless(function(cursor) {
 					if (channel != null)
 						cursor.set('wireless', a.name, 'channel', `${channel}`);
@@ -1238,10 +1392,91 @@ const methods = {
 						result: { radio: a.name, channel: channel, htmode: htmode, disabled: disabled, txpower: txpower, country: country },
 						verify: function(st) {
 							return verify_radio(st, a.name, effDisabled, channel, htmode);
+						},
+						post_verify: function(st, cb) {
+							if (effDisabled || (!channelChanged && !htmodeChanged && !txpowerChanged && !countryChanged)) {
+								cb({ ok: true });
+								return;
+							}
+
+							poll_info_verify(a.name, function(info) {
+								if (channelChanged && int(info.channel ?? 0) != channel)
+									return false;
+
+								if (txpowerChanged && int(info.txpower ?? -1) != txpower)
+									return false;
+
+								if (countryChanged && info.country != country)
+									return false;
+
+								return true;
+							}, 30, 300, cb);
 						}
 					};
 				});
+			}
+
+			let needsCaps = channelChanged || htmodeChanged || txpowerChanged || countryChanged;
+
+			if (!needsCaps)
+				return run_mutation(req, a.base_revision, applyRadio);
+
+			let ticket = req.defer();
+
+			capabilities_async(a.name, function(caps) {
+				if (!caps.ok) {
+					req.reply(fail('capabilities_unavailable', caps.error ?? '无法读取 Radio 驱动能力'));
+					return;
+				}
+
+				if (channel != null || htmode != null) {
+					let effChannel = channel ?? int(caps.info?.channel ?? sec.channel ?? 0);
+					let effMode = htmode ?? caps.info?.htmode ?? sec.htmode ?? null;
+					let capCh = find_cap_channel(caps.channels, effChannel);
+
+					if (!capCh) {
+						req.reply(fail('invalid_channel_for_radio', `信道 ${effChannel} 不在该 Radio 支持列表中`));
+						return;
+					}
+
+					if (capCh.restricted) {
+						req.reply(fail('channel_not_allowed', `信道 ${effChannel} 在当前地区码下受限`));
+						return;
+					}
+
+					if (capCh.dfs && channel != null && `${channel}` != `${sec.channel ?? ''}`) {
+						req.reply(fail('dfs_not_supported', `信道 ${effChannel} 可能需要 DFS 检测，当前版本不允许切换到一个新的 DFS 信道`));
+						return;
+					}
+
+					if (htmode != null && index(caps.htmodes, htmode) < 0) {
+						req.reply(fail('invalid_htmode_for_radio', `${htmode} 不在该 Radio 支持的带宽模式中`));
+						return;
+					}
+
+					if (effMode != null && !channel_supports_htmode(capCh, effMode)) {
+						req.reply(fail('invalid_channel_combination', `信道 ${effChannel} 不支持 ${effMode}`));
+						return;
+					}
+				}
+
+				if (txpower != null && index(caps.txpowers, txpower) < 0) {
+					req.reply(fail('invalid_txpower_for_radio', `发射功率 ${txpower} dBm 不在该 Radio 支持列表中`));
+					return;
+				}
+
+				if (country != null && index(caps.countries, country) < 0) {
+					req.reply(fail('invalid_country_for_radio', `国家码 ${country} 不被当前驱动接受`));
+					return;
+				}
+
+				/* 将写入事务放到下一个事件循环，避免过深的嵌套 ubus 回调 */
+				uloop.timer(0, function() {
+					run_mutation(req, a.base_revision, applyRadio, ticket);
+				});
 			});
+
+			return ticket;
 		}
 	},
 
@@ -1281,6 +1516,21 @@ const methods = {
 
 			let hidden = bool_value(a.hidden, false) === true;
 			let disabled = bool_value(a.disabled, false) === true;
+
+			if (!disabled && wl[a.device]?.disabled == '1') {
+				req.reply(fail('radio_disabled', '所属 Radio 当前已禁用，请先启用 Radio 或创建禁用状态的接口'));
+				return null;
+			}
+
+			let ap_count = 0;
+			for (let k in wl)
+				if (is_wifi_iface(wl[k]))
+					ap_count++;
+
+			if (ap_count >= 32) {
+				req.reply(fail('interface_limit', 'Wi-Fi Interface 数量已达到 32 个配置上限'));
+				return null;
+			}
 
 			return run_mutation(req, a.base_revision, function(current) {
 				let created = null;
@@ -1389,6 +1639,11 @@ const methods = {
 			let hidden = bool_value(a.hidden, sec.hidden == '1') === true;
 			let disabled = bool_value(a.disabled, sec.disabled == '1') === true;
 
+			if (!disabled && wl[device]?.disabled == '1') {
+				req.reply(fail('radio_disabled', '所属 Radio 当前已禁用，请先启用 Radio'));
+				return null;
+			}
+
 			return run_mutation(req, a.base_revision, function(current) {
 				return mutate_wireless(function(cursor) {
 					cursor.set('wireless', a.section, 'device', device);
@@ -1441,6 +1696,11 @@ const methods = {
 
 			let device = sec.device ?? '';
 			let ssid = sec.ssid ?? '';
+
+			if (enabled && wl[device]?.disabled == '1') {
+				req.reply(fail('radio_disabled', '所属 Radio 当前已禁用，请先启用 Radio'));
+				return null;
+			}
 
 			return run_mutation(req, a.base_revision, function(current) {
 				return mutate_wireless(function(cursor) {
@@ -1506,6 +1766,11 @@ const methods = {
 
 			if (!task || req.args.task != task.id || task.phase != 'pending_confirm') {
 				req.reply(fail('task_not_found', '待确认任务不存在或已结束'));
+				return;
+			}
+
+			if (task.deadline != null && time() > task.deadline) {
+				req.reply(fail('task_expired', '确认时间已过，配置正在自动回滚'));
 				return;
 			}
 
