@@ -29,7 +29,7 @@ The API now models the GL.iNet-style Radio fields explicitly instead of asking t
 | `band` | `2g`, `5g` (read-only) | Physical Radio band; fixed by hardware/UCI |
 | `mode` | `ax`, `ac`, `n`, `legacy` | UI labels are `11g/n/ax`, `11g/n`, `11g` on 2.4 GHz and `11a/n/ac/ax`, `11a/n/ac`, `11a/n`, `11a` on 5 GHz |
 | `width` | `20`, `40`, `80`, `160` MHz | Allowed set depends on Radio, mode and channel flags; `legacy` supports 20 MHz only |
-| `channel` | `auto` in read results, integer `0` in write requests meaning automatic, or `1–196` | `0` is the OpenWrt auto-channel convention; manual choices exclude restricted and DFS channels; auto lets the driver choose |
+| `channel` | `auto` in read results, integer `0` in write requests meaning automatic, or `1–196` | `0` is the OpenWrt auto-channel convention; restricted channels are rejected; DFS channels are selectable with a warning and require a valid regulatory domain; auto lets the driver choose |
 
 `radios` returns both the raw UCI-compatible `htmode` (or `null` for legacy) and the derived friendly fields:
 
@@ -46,7 +46,7 @@ The API now models the GL.iNet-style Radio fields explicitly instead of asking t
 - `band`, `ifname`, `info` (redacted iwinfo data), `htmodes`, `hwmodes`;
 - `modes`: `[{ "id": "ax", "label": "11g/n/ax", "widths": [20, 40] }, ...]` derived from the Radio's actual `info.htmodes`;
 - `channels`: actual frequencies with `restricted`, `active`, `flags`, plus `dfs` classification;
-- `txpowers` and `countries` accepted by the driver;
+- `txpowers` and `countries` accepted by the driver, plus `country_names` (code → name from iwinfo);
 - `freqlist_error`, `txpowerlist_error`, `countrylist_error` if a driver query fails.
 
 ### Mode/width write mapping
@@ -64,11 +64,13 @@ Validation before writing:
 
 - radio must exist;
 - `channel=0` → auto; other channel values must be numeric integers in `1–196` and present in the Radio capability list;
-- manual restricted channels return `channel_not_allowed`; newly selected DFS channels return `dfs_not_supported`; auto channel is allowed and lets the system select;
+- manual restricted channels return `channel_not_allowed`;
+- DFS-labelled channels are allowed for explicit selection; the UI warns that a valid country and possibly radar/CAC handling are required; auto channel is allowed and lets the system select;
+- `country=00` is accepted as the driver-default marker only when no explicit country is configured; explicitly setting `00` over an existing country is rejected (`invalid_country_for_radio`) because hostapd rejects literal `00` as `country_code`;
 - `mode` must be supported by that Radio; `width` must be supported for the chosen mode;
 - channel + mode/width combination must be allowed by channel flags (`invalid_channel_combination`);
 - driver-supported TX power and country lists are checked;
-- after applying, netifd runtime state and (for changed channel/TX power/country) iwinfo state are verified; unmatched values auto-rollback.
+- after applying, netifd runtime state and iwinfo channel/TX power/country values are verified; changed channel/mode/country additionally requires the AP to reach hostapd `status=ENABLED`; otherwise the mutation auto-rolls back with `apply_failed`.
 
 `radios.runtime.channel` is netifd's configured runtime field and can remain `auto`; the actual selected channel is available as `capabilities.info.channel` (and is displayed by the LuCI UI). Legacy removal of `htmode` was verified on hardware: hostapd has no `ieee80211n/ac/ax`, and `iwinfo` reports HT Mode `null`.
 
@@ -89,7 +91,7 @@ Writes and task lifecycle:
 
 | Method | Purpose |
 | --- | --- |
-| `set_radio {name, base_revision, channel?, mode?, width?, htmode?, disabled?, txpower?, country?}` | Update Radio fields; channel `0` means auto; `mode+width` and raw `htmode` are mutually exclusive |
+| `set_radio {name, base_revision, channel?, mode?, width?, htmode?, disabled?, txpower?, country?}` | Update Radio fields; channel `0` means auto; `mode+width` and raw `htmode` are mutually exclusive; optional `txpower` and `country` are checked against driver lists and post-apply state |
 | `create_interface {base_revision, device, ssid, network, encryption, key, hidden, disabled}` | Create a named AP interface |
 | `update_interface {section, base_revision, ...}` | Update an AP interface; blank key preserves existing password |
 | `set_interface_enabled {section, base_revision, enabled}` | Enable/disable interface |
@@ -124,7 +126,7 @@ The repository contains no frontend assets and does not need Node.js:
 make package/wifi-manager/compile V=s
 ```
 
-Produces `wifi-manager-0.1.0-r31.apk` as a `noarch` package. The LuCI frontend is built in `cookie-packages-luci`.
+Produces `wifi-manager-0.1.0-r34.apk` as a `noarch` package. The LuCI frontend is built in `cookie-packages-luci`.
 
 ## Offline tests
 
@@ -132,7 +134,7 @@ Produces `wifi-manager-0.1.0-r31.apk` as a `noarch` package. The LuCI frontend i
 UCODE=/path/to/ucode sh tests/run.sh
 ```
 
-The ucode interpreter must support `-L` and `-F`. Current suite: 78 passing checks covering read mapping, Network eligibility, Radio capabilities/mode widths, input validation, interface limits, redaction and degraded ubus behavior. `tests/fixtures/filogic-7981.json` is a generic dual-radio fixture; the target Airoha/MT7916AN validation used real device data.
+The ucode interpreter must support `-L` and `-F`. Current suite: 86 passing checks covering read mapping, Network eligibility, Radio capabilities/mode widths, input validation, interface limits, scan normalization, redaction and degraded ubus behavior. `tests/fixtures/filogic-7981.json` is a generic dual-radio fixture; the target Airoha/MT7916AN validation used real device data.
 
 ## On-device verification
 
@@ -147,14 +149,22 @@ Verified during the parameter update:
 - invalid mode (`g`), invalid width (`30`), `legacy` width 40, unsupported per-radio width, conflicting `htmode` + `mode/width`, and missing pair fields returned structured errors; tests added.
 - `mode=ax, width=160` on channel 36 produced active `HE160`; as with GL.iNet guidance, 160 MHz can occupy DFS spectrum even when a non-DFS primary channel is chosen.
 
+Advanced-feature verification on the same target:
+
+- TX power: UI offers the driver `txpowerlist` values (0–20 dBm in world domain, up to 24 dBm after setting a country); selecting 10 dBm and then 20 dBm was applied, confirmed, and read back as actual `iwinfo.txpower` 10/20 on radio0.
+- Country: 247 country codes with names returned; setting `US` changed driver country to `US`; channel 52 (DFS) with `US` reached hostapd `ENABLED` and confirmed; with default world country the same DFS selection failed in the hostapd verification and rolled back cleanly after about 10 s.
+- Country default: explicit `00` over an existing country is rejected; the UI only displays `00 · 驱动默认（世界）` when the Radio has no explicit country. Removing an already-set country and reloading may leave the driver regulatory domain at its previous value until reboot; the UI does not offer switching back to 00 once a country is set.
+- Scan: `scan_nearby radio0` returned 54 real neighbor BSSIDs in ~1.4 s, with per-channel counts; `radio1` scan returned 5 results. The LuCI scan dialog shows neighbor APs, candidate channels, weighted overlap/co-signal scores and recommends the lowest-score non-DFS channel for the current width; "采用推荐信道" pre-fills the Radio form.
+- DFS/CAC limitation: on this target with `US`/`CN`, DFS channels 52+ reached `ENABLED` immediately (no long CAC wait observed); the backend waits up to ~9 s for hostapd `ENABLED`. On platform/regulatory combinations that require a longer CAC, the current synchronous request model would roll back instead of waiting through full CAC.
+
 Earlier device verification covered interface CRUD/rollback/confirmation, timeout auto-rollback, all five encryptions, SSID/key boundaries, hidden/disabled interfaces, stale revision conflict, busy exclusion, and restored config hash `35d4b624a120877e6ff70fd503ffe1f29322ae8036f83e461c1261c804604791`.
 
 ## Known gaps relative to GL.iNet / production
 
-- Manual DFS channel selection is not supported; auto channel and width 160 can still result in DFS spectrum use.
-- TX power is API-checked and read-only in the UI; changing it is driver-dependent (one attempt on MT7916AN rolled back when the driver did not reflect the value). No per-transmit-power UI control.
-- Country/region is read-only in the UI.
-- No randomized BSSID, per-band guest/IoT provisioning, VLAN/DHCP/firewall orchestration, QR code or channel scan/optimization UI yet.
+- DFS selection is available with a warning, but the synchronous apply path waits only about 9 s for hostapd `ENABLED`; longer real-world CAC waits need an async apply state machine. DFS depends on a valid country/regulatory domain.
+- TX power and country are editable in the UI and post-verified. TX power behavior remains driver-dependent; if the driver does not reflect the selected value, the task rolls back. Country cannot be returned to world-default `00` through the UI once an explicit country was set (hostapd rejects literal `00`; regulatory domain may persist until reboot).
+- Channel scan/optimization is a user-triggered `iwinfo scan` with a heuristic score (spectrum overlap × signal weight for the current width). Scanning the active AP interface can briefly disturb wireless; no background scan or automatic channel application.
+- No randomized BSSID, per-band guest/IoT provisioning, VLAN/DHCP/firewall orchestration or QR code yet.
 - 6 GHz / EHT (Wi-Fi 7) is not modeled; current mode labels cover 2.4/5 GHz up to HE.
 - Broadcast changes call global `network reload`, which can briefly disconnect wireless clients; the UI confirmation step protects accidental loss but 60 seconds may be short when reconnecting over Wi-Fi.
 - No independent client-association/internet test; no 32-BSS hardware stress test.

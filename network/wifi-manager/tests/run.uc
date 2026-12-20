@@ -130,11 +130,25 @@ ok(length(caps.value.htmodes) == 4, 'capabilities 返回 htmodes');
 ok(length(caps.value.channels) == 3, 'capabilities 返回 freqlist 信道');
 ok(length(caps.value.txpowers) == 4, 'capabilities 返回 txpowerlist');
 ok(length(caps.value.countries) == 3, 'capabilities 返回 countrylist');
+ok(caps.value.country_names.CN == 'China', 'capabilities 返回国家名称');
 ok(caps.value.band == '2g', 'capabilities 返回 band');
 let axMode = find(caps.value.modes, m => m.id == 'ax');
 ok(axMode != null && axMode.label == '11g/n/ax' && length(axMode.widths) == 2, 'capabilities 返回 11g/n/ax 模式与宽度');
 let legacyMode = find(caps.value.modes, m => m.id == 'legacy');
 ok(legacyMode != null && length(legacyMode.widths) == 1 && legacyMode.widths[0] == 20, 'capabilities 返回 legacy 20 MHz');
+
+printf('
+[信道扫描]
+');
+let scan = invoke('scan_nearby', { radio: 'radio0' });
+ok(scan.error == null && scan.value.ok == true, 'scan_nearby 成功');
+ok(scan.value.radio == 'radio0' && scan.value.ifname == 'phy0-ap0', 'scan_nearby 返回 Radio 和接口');
+ok(length(scan.value.results) == 3, 'scan_nearby 返回邻居 BSSID');
+ok(scan.value.results[0].width == 20, '2.4G no-secondary 邻居宽度为 20');
+ok(scan.value.results[1].width == 40, '2.4G secondary above 邻居宽度为 40');
+ok(scan.value.channel_counts['1'] == 1 && scan.value.channel_counts['11'] == 1, 'scan_nearby 汇总信道计数');
+let badScan = invoke('scan_nearby', { radio: 'missing' });
+ok(badScan.value.code == 'radio_not_found', 'scan_nearby 拒绝不存在 Radio');
 
 printf('\n[写入前校验]\n');
 let badssid = invoke('create_interface', { base_revision: 'x', device: 'radio0', ssid: '', network: 'lan', encryption: 'psk2', key: '12345678', hidden: false, disabled: false });

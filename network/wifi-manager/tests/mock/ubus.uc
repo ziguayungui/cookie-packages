@@ -30,6 +30,16 @@ return {
 				else if (opts.object == 'iwinfo' && opts.method == 'countrylist') {
 					data = (f.iwinfo_countrylist ?? {})[opts.data?.device] ?? { results: [] };
 				}
+				else if (opts.object == 'iwinfo' && opts.method == 'scan') {
+					data = (f.iwinfo_scan ?? {})[opts.data?.device] ?? { results: [] };
+				}
+				else if (opts.object == 'hostapd.' + (opts.data?.ifname ?? '') && opts.method == 'get_status') {
+					data = null;
+				}
+				else if (substr(opts.object, 0, 8) == 'hostapd.' && opts.method == 'get_status') {
+					data = (f.hostapd_status ?? {})[opts.object] ?? null;
+					if (data == null) code = 5;
+				}
 				else if (opts.object == 'network' && opts.method == 'reload') {
 					data = {};
 				}

@@ -59,6 +59,15 @@
 		"phy0-ap0": { "results": [ { "dbm": 1 }, { "dbm": 6 }, { "dbm": 11 }, { "dbm": 20 } ] }
 	},
 	"iwinfo_countrylist": {
-		"phy0-ap0": { "results": [ { "code": "00" }, { "code": "CN" }, { "code": "US" } ] }
+		"phy0-ap0": { "results": [ { "code": "00", "country": "World" }, { "code": "CN", "country": "China" }, { "code": "US", "country": "United States" } ] }
+	},
+	"iwinfo_scan": {
+		"phy0-ap0": {
+			"results": [
+				{ "ssid": "Neighbor-A", "bssid": "aa:bb:cc:dd:ee:01", "band": 2, "channel": 1, "mhz": 2412, "signal": -55, "quality": 55, "ht_operation": { "secondary_channel_offset": "no secondary" }, "vht_operation": { "channel_width": 40 } },
+				{ "ssid": "Neighbor-B", "bssid": "aa:bb:cc:dd:ee:02", "band": 2, "channel": 11, "mhz": 2462, "signal": -75, "quality": 35, "ht_operation": { "secondary_channel_offset": "above" }, "vht_operation": { "channel_width": 40 } },
+				{ "ssid": "", "bssid": "aa:bb:cc:dd:ee:03", "band": 2, "channel": 6, "mhz": 2437, "signal": -80, "quality": 30, "ht_operation": { "secondary_channel_offset": "no secondary" }, "vht_operation": { "channel_width": 20 } }
+			]
+		}
 	}
 }

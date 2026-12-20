@@ -100,6 +100,28 @@ function build_wireless_modes(band, htmodes) {
 	return modes;
 }
 
+function scan_result_width(item) {
+	let band = item.band ?? null;
+	let ht = item.ht_operation ?? {};
+	let vht = item.vht_operation ?? {};
+	let offset = ht.secondary_channel_offset ?? '';
+
+	if (band == 5 || band == 6) {
+		if (type(vht.channel_width) == 'int' || type(vht.channel_width) == 'double')
+			return int(vht.channel_width);
+
+		if (offset != '' && offset != 'no secondary')
+			return 40;
+
+		return 20;
+	}
+
+	if (offset != '' && offset != 'no secondary')
+		return 40;
+
+	return 20;
+}
+
 function caps_has_mode(caps, id) {
 	for (let m in (caps.modes ?? []))
 		if (m.id == id)
@@ -866,6 +888,41 @@ function radio_iwinfo_async(radio, cb) {
 	});
 }
 
+function hostapd_status_async(ifname, cb) {
+	call_async('hostapd.' + ifname, 'get_status', {}, function(code, data, err) {
+		let detail = call_error(code, err);
+		let state = type(data) == 'object' ? data.status : null;
+
+		if (detail == null && state != 'ENABLED')
+			detail = `AP 状态为 ${state ?? '未知'}`;
+
+		if (detail != null || type(data) != 'object') {
+			cb(fail('ap_not_enabled', `AP 未进入 ENABLED 状态：${detail ?? 'hostapd 不可用'}`));
+			return;
+		}
+
+		cb({ ok: true, data: data });
+	});
+}
+
+function poll_hostapd_enabled(ifname, remaining, interval, cb) {
+	hostapd_status_async(ifname, function(res) {
+		if (res.ok) {
+			cb({ ok: true });
+			return;
+		}
+
+		if (remaining <= 1) {
+			cb(res);
+			return;
+		}
+
+		uloop.timer(interval, function() {
+			poll_hostapd_enabled(ifname, remaining - 1, interval, cb);
+		});
+	});
+}
+
 function poll_info_verify(radio, predicate, remaining, interval, cb) {
 	radio_iwinfo_async(radio, function(res) {
 		let matched = false;
@@ -1095,12 +1152,17 @@ function capabilities_async(radio, cb) {
 
 					call_async('iwinfo', 'countrylist', { device: ifname }, function(cc, cl, ce) {
 						let countries = [];
+						let country_names = {};
 
 						if (cc == 0 && type(cl) == 'object' && type(cl.results) == 'array') {
 							for (let item in cl.results) {
 								let code = item.code ?? item.iso3166 ?? null;
-								if (type(code) == 'string')
+								if (type(code) == 'string') {
 									push(countries, code);
+									let name = item.country ?? item.name ?? null;
+									if (type(name) == 'string' && name != '')
+										country_names[code] = name;
+								}
 							}
 						}
 
@@ -1117,6 +1179,7 @@ function capabilities_async(radio, cb) {
 							channels: channels,
 							txpowers: txpowers,
 							countries: countries,
+							country_names: country_names,
 							freqlist_error: call_error(fc, fe),
 							txpowerlist_error: call_error(tc, te),
 							countrylist_error: call_error(cc, ce)
@@ -1381,6 +1444,81 @@ const methods = {
 		}
 	},
 
+	/* 扫描周边 Wi-Fi，返回归一化结果供信道选择/优化 */
+	scan_nearby: {
+		args: { radio: '' },
+		call: function(req) {
+			let a = req.args;
+			let wl = read_wireless();
+
+			if (type(a.radio) != 'string' || !is_wifi_device(wl[a.radio] ?? {})) {
+				req.reply(fail('radio_not_found', 'Radio 不存在'));
+				return null;
+			}
+
+			if (activeTask) {
+				req.reply(fail('busy', '已有配置任务正在执行', { task: task_summary() }));
+				return null;
+			}
+
+			let ticket = req.defer();
+
+			call_async('network.wireless', 'status', {}, function(sc, sd, se) {
+				let st = status_from_response(sc, sd, se);
+				let ifname = st.ok ? radio_interface_name(st, a.radio) : null;
+
+				if (!ifname) {
+					req.reply(fail('radio_inactive', st.ok ? 'Radio 当前没有可用的运行接口' : '无法读取无线运行状态'));
+					return;
+				}
+
+				call_async('iwinfo', 'scan', { device: ifname }, function(ic, data, ie) {
+					if (ic != 0 || type(data) != 'object' || type(data.results) != 'array') {
+						req.reply(fail('scan_failed', call_error(ic, ie) ?? '无法扫描周边 Wi-Fi'));
+						return;
+					}
+
+					let results = [];
+					let channel_counts = {};
+
+					for (let item in data.results) {
+						if (type(item) != 'object')
+							continue;
+
+						let entry = {
+							ssid: item.ssid ?? '',
+							bssid: item.bssid ?? null,
+							band: item.band ?? null,
+							channel: item.channel ?? null,
+							mhz: item.mhz ?? null,
+							signal: item.signal ?? null,
+							quality: item.quality ?? null,
+							width: scan_result_width(item)
+						};
+						push(results, entry);
+
+						if (entry.channel != null) {
+							let key = `${entry.channel}`;
+							channel_counts[key] = (channel_counts[key] ?? 0) + 1;
+						}
+					}
+
+					req.reply({
+						ok: true,
+						radio: a.radio,
+						ifname: ifname,
+						scanned_at: time(),
+						results: results,
+						channel_counts: channel_counts,
+						task: task_summary()
+					});
+				});
+			});
+
+			return ticket;
+		}
+	},
+
 	/* 修改 Radio：工作模式、信道（含 auto）、通信宽度、启停、可选功率/国家码 */
 	set_radio: {
 		args: { name: '', base_revision: '', channel: 0, htmode: '', mode: '', width: 0, disabled: true, txpower: 0, country: '' },
@@ -1474,7 +1612,7 @@ const methods = {
 
 			let txpower = null;
 
-			if (a.txpower != null) {
+			if (a.txpower != null && a.txpower != '') {
 				let tp = int(a.txpower);
 
 				if (tp < 0 || tp > 30) {
@@ -1494,6 +1632,15 @@ const methods = {
 				}
 
 				country = a.country;
+
+				if (country == '00') {
+					if (sec.country == null)
+						country = null;
+					else {
+						req.reply(fail('invalid_country_for_radio', '00 仅为驱动默认值，不能显式设置；请选择具体国家/地区'));
+						return null;
+					}
+				}
 			}
 
 			if (channel == null && htmode == null && disabled == null && txpower == null && country == null) {
@@ -1505,7 +1652,8 @@ const methods = {
 			let channelChanged = channel != null && `${channel}` != `${sec.channel ?? ''}`;
 			let htmodeChanged = htmode != null && ((htmode == 'NOHT' ? null : htmode) ?? '') != (sec.htmode ?? '');
 			let txpowerChanged = txpower != null && `${txpower}` != `${sec.txpower ?? ''}`;
-			let countryChanged = country != null && country != (sec.country ?? '');
+			let countryChanged = country != null && country != (sec.country ?? '00');
+			let verifyHostapd = channelChanged || htmodeChanged || countryChanged;
 
 			function applyRadio(current) {
 				return mutate_wireless(function(cursor) {
@@ -1566,7 +1714,26 @@ const methods = {
 									return false;
 
 								return true;
-							}, 30, 300, cb);
+							}, 30, 300, function(pv) {
+								if (!pv.ok) {
+									cb(pv);
+									return;
+								}
+
+								if (!verifyHostapd) {
+									cb({ ok: true });
+									return;
+								}
+
+								let ifname = radio_interface_name(st, a.name);
+
+								if (!ifname) {
+									cb(fail('ap_not_enabled', 'Radio 当前没有可用的 AP 接口'));
+									return;
+								}
+
+								poll_hostapd_enabled(ifname, 30, 300, cb);
+							});
 						}
 					};
 				});
@@ -1612,11 +1779,6 @@ const methods = {
 
 						if (capCh.restricted) {
 							req.reply(fail('channel_not_allowed', `信道 ${effChannel} 在当前地区码下受限`));
-							return;
-						}
-
-						if (capCh.dfs && `${channel}` != `${sec.channel ?? ''}`) {
-							req.reply(fail('dfs_not_supported', `信道 ${effChannel} 可能需要 DFS 检测，当前版本不允许切换到一个新的 DFS 信道`));
 							return;
 						}
 
