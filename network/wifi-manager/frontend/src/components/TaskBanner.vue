@@ -23,7 +23,7 @@ const pending = computed(() => state.task?.phase === 'pending_confirm')
 const remaining = computed(() => {
   if (!state.task || !pending.value) return 0
   if (state.task.remaining != null) {
-    const elapsed = Math.floor((now.value - (state.task._receivedAt || now.value)) / 1000)
+    const elapsed = Math.max(0, Math.floor((now.value - (state.task._receivedAt || now.value)) / 1000))
     return Math.max(0, state.task.remaining - elapsed)
   }
   return state.task.deadline ? Math.max(0, state.task.deadline - Math.floor(now.value / 1000)) : 0
@@ -53,19 +53,21 @@ const rollback = async () => {
 <template>
   <div
     v-if="state.task"
+    role="status"
+    aria-live="polite"
     class="mx-4 mb-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-950 shadow-sm md:mx-6 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100"
   >
     <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
       <div class="flex items-start gap-3">
         <BaseIcon :path="mdiAlertCircle" class="mt-0.5 flex-none" size="22" />
         <div>
-          <div class="font-semibold">{{ pending ? '配置等待确认' : '配置恢复状态' }}</div>
+          <div class="font-semibold">{{ pending ? '新配置已生效，请确认保留' : '配置恢复状态' }}</div>
           <div v-if="pending" class="text-sm">
-            新配置已应用到无线服务。请在
+            剩余
             <span class="inline-flex items-center gap-1 font-mono font-bold">
-              <BaseIcon :path="mdiClockOutline" size="16" /> {{ remaining }}s
+              <BaseIcon :path="mdiClockOutline" size="16" /> {{ remaining }} 秒
             </span>
-            内确认；超时或点击回滚会恢复修改前的配置。
+            。确认后保留本次修改；不操作或点击“立即回滚”将恢复修改前的配置。
           </div>
           <div v-else class="text-sm">
             自动恢复未完成，请检查配置或重启 rpcd 后再操作。

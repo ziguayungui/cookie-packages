@@ -126,7 +126,8 @@ export async function runMutation(method, params, successText) {
     }
 
     if (result.status === 'pending_confirm') {
-      state.notice = '配置已应用，请在倒计时内确认保留；否则设备会自动回滚。'
+      // The task banner is the single confirmation surface while pending.
+      state.notice = ''
       await refresh({ silent: true })
       return result
     }

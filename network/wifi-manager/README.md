@@ -93,7 +93,7 @@ cd ..
 rm -rf web && cp -a frontend/dist web
 ```
 
-The 25.12 build produces `wifi-manager-0.1.0-r27.apk` and `wifi-manager-ui-0.1.0-r27.apk` as `noarch` packages.
+The 25.12 build produces `wifi-manager-0.1.0-r29.apk` and `wifi-manager-ui-0.1.0-r29.apk` as `noarch` packages.
 
 ## Offline tests
 
