@@ -80,11 +80,18 @@ ok(home.runtime.ifname == 'phy0-ap0', 'ifname 来自运行时而非猜测');
 ok(home.runtime.stations == 2, 'station 计数正确');
 ok(home.key_present == true, '报告 key 是否存在');
 ok(home.encryption == 'sae-mixed', '加密方式来自 UCI');
+ok(type(home.network) == 'array' && length(home.network) == 1 && home.network[0] == 'lan', '单个 network 字符串归一化为数组');
 ok(home['key'] == null, '不回传明文密码');
 
 let guest = find(i.value.interfaces, x => x.section == 'guest0');
 ok(guest.disabled == true, '停用接口标记为 disabled');
 ok(guest.runtime.stations == 0, '空 station 列表计 0');
+
+printf('\n[_probe 脱敏]\n');
+let probe_ok = invoke('_probe');
+ok(probe_ok.error == null, '_probe 正常返回');
+ok(index(sprintf('%J', probe_ok.value), 'secret-value') < 0, '_probe 不包含 Wi-Fi 明文密码');
+ok(probe_ok.value.wireless_status.data.radio0.interfaces[0].config.key == '[redacted]', '_probe 的 key 字段被替换为占位符');
 
 printf('\n[networks 可关联性]\n');
 let n = invoke('networks');

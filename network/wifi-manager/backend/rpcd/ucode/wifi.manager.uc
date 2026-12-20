@@ -214,6 +214,41 @@ function is_wifi_device(sec) {
 }
 
 /**
+ * UCI 的 network 在单个值时是字符串，多个值时是数组。API 统一为数组。
+ */
+function network_list(value) {
+	if (value == null)
+		return [];
+
+	if (type(value) == 'array')
+		return value;
+
+	return [ value ];
+}
+
+/**
+ * 诊断探针可以展示原始结构，但绝不能回传密码等秘密字段。
+ */
+function redact_secrets(value) {
+	if (type(value) == 'array')
+		return map(value, v => redact_secrets(v));
+
+	if (type(value) != 'object')
+		return value;
+
+	let out = {};
+
+	for (let k in value) {
+		if (k == 'key' || k == 'password' || k == 'passwd' || k == 'private_key')
+			out[k] = '[redacted]';
+		else
+			out[k] = redact_secrets(value[k]);
+	}
+
+	return out;
+}
+
+/**
  * 判断 Network 是否适合挂接无线 AP：allow / deny(原因) / unknown(禁选待确认)。
  * 不做拓扑推断，不修改任何网络配置。
  */
@@ -333,7 +368,7 @@ const methods = {
 			call_async('network.wireless', 'status', {}, function(sc, sd, se) {
 				base.wireless_status = {
 					code: sc,
-					data: sd ?? null,
+					data: redact_secrets(sd ?? null),
 					error: call_error(sc, se)
 				};
 
@@ -428,7 +463,9 @@ const methods = {
 					if (!is_wifi_iface(sec))
 						continue;
 
-					for (let n in (sec.network ?? []))
+					let networks = network_list(sec.network);
+
+					for (let n in networks)
 						users[n] = true;
 
 					push(list, {
@@ -436,7 +473,7 @@ const methods = {
 						ssid: sec.ssid ?? null,
 						device: sec.device ?? null,
 						mode: sec.mode ?? null,
-						network: sec.network ?? [],
+						network: networks,
 						encryption: sec.encryption ?? null,
 						hidden: sec.hidden === '1',
 						disabled: sec.disabled === '1',
@@ -473,7 +510,7 @@ const methods = {
 				if (!is_wifi_iface(wl[k]))
 					continue;
 
-				for (let n in (wl[k].network ?? []))
+				for (let n in network_list(wl[k].network))
 					users[n] = true;
 			}
 

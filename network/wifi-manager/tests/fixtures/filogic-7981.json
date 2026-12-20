@@ -2,9 +2,9 @@
 	"wireless": {
 		"radio0": { ".type": "wifi-device", "band": "5g", "channel": "36", "htmode": "HE80", "country": "CN", "txpower": "20", "disabled": "0" },
 		"radio1": { ".type": "wifi-device", "band": "2g", "channel": "6", "htmode": "HE20", "disabled": "0" },
-		"default_radio0": { ".type": "wifi-iface", "device": "radio0", "mode": "ap", "ssid": "Home-5G", "network": [ "lan" ], "encryption": "sae-mixed", "key": "secret-value", "disabled": "0" },
-		"default_radio1": { ".type": "wifi-iface", "device": "radio1", "mode": "ap", "ssid": "Home", "network": [ "lan" ], "encryption": "sae-mixed", "disabled": "0" },
-		"guest0": { ".type": "wifi-iface", "device": "radio0", "mode": "ap", "ssid": "Guest", "network": [ "guest" ], "encryption": "psk2", "disabled": "1" }
+		"default_radio0": { ".type": "wifi-iface", "device": "radio0", "mode": "ap", "ssid": "Home-5G", "network": "lan", "encryption": "sae-mixed", "key": "secret-value", "disabled": "0" },
+		"default_radio1": { ".type": "wifi-iface", "device": "radio1", "mode": "ap", "ssid": "Home", "network": "lan", "encryption": "sae-mixed", "disabled": "0" },
+		"guest0": { ".type": "wifi-iface", "device": "radio0", "mode": "ap", "ssid": "Guest", "network": "guest", "encryption": "psk2", "disabled": "1" }
 	},
 	"network": {
 		"loopback": { ".type": "interface", "proto": "static", "device": "lo" },
@@ -24,7 +24,7 @@
 			"up": true, "pending": false, "autostart": true, "disabled": false, "retry_setup_failed": false,
 			"config": { "channel": "36", "htmode": "HE80" },
 			"interfaces": [
-				{ "section": "default_radio0", "ifname": "phy0-ap0", "vlans": [], "stations": [ { "section": "sta1" }, { "section": "sta2" } ] },
+				{ "section": "default_radio0", "ifname": "phy0-ap0", "config": { "ssid": "Home-5G", "key": "secret-value", "network": [ "lan" ] }, "vlans": [], "stations": [ { "section": "sta1" }, { "section": "sta2" } ] },
 				{ "section": "guest0", "ifname": "phy0-ap1", "vlans": [], "stations": [] }
 			]
 		},

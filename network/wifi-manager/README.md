@@ -50,8 +50,8 @@ make package/wifi-manager/compile V=s
 make package/wifi-manager-ui/compile V=s
 ```
 
-The 25.12 build produces `wifi-manager-0.1.0-r5.apk` and
-`wifi-manager-ui-0.1.0-r5.apk` as `noarch` packages.
+The 25.12 build produces `wifi-manager-0.1.0-r6.apk` and
+`wifi-manager-ui-0.1.0-r6.apk` as `noarch` packages.
 
 Target images supplied by the maintainers use OpenWrt 25.12 and APK; verify the
 package output with the matching target SDK. No Node.js runtime is needed on
@@ -65,7 +65,7 @@ The ucode interpreter must support `-L` and `-F`:
 UCODE=/path/to/ucode sh tests/run.sh
 ```
 
-Tests use stubs for `fs`, `uci`, `ubus` and `uloop`, with a dual-band dual-radio fixture. The current suite has 44 checks.
+Tests use stubs for `fs`, `uci`, `ubus` and `uloop`, with a dual-band dual-radio fixture. The current suite has 49 checks.
 They cover section-to-runtime mapping, Network eligibility and degraded behavior
 when `network.wireless status` is unavailable.
 
