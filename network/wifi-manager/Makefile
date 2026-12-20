@@ -1,20 +1,17 @@
 # SPDX-License-Identifier: MIT
 #
-# Wi-Fi Manager — reusable OpenWrt packages.
-#
-# Source layout:
+# Wi-Fi Manager backend for OpenWrt 25.12+.
 #   backend/rpcd/ucode/wifi.manager.uc  -> wifi-manager
-#   web/, acl/                         -> wifi-manager-ui
+#   LuCI frontend + ACL                  -> cookie-packages-luci (luci-app-wifi-manager)
 #
-# Build against an OpenWrt SDK/buildroot matching the target (25.12+).
+# Build with:
 #   make package/wifi-manager/compile V=s
-#   make package/wifi-manager-ui/compile V=s
 
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=wifi-manager
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=29
+PKG_RELEASE:=31
 
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=Wi-Fi Manager maintainers
@@ -24,7 +21,7 @@ include $(INCLUDE_DIR)/package.mk
 define Package/wifi-manager
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=Wi-Fi management API (rpcd/ubus)
+  TITLE:=Wi-Fi Manager backend API (rpcd/ubus)
   URL:=https://github.com/ziguayungui/cookie-packages
   DEPENDS:=+rpcd +rpcd-mod-ucode +rpcd-mod-iwinfo \
 	+ucode-mod-ubus +ucode-mod-uci +ucode-mod-fs +ucode-mod-uloop +ucode-mod-digest
@@ -32,22 +29,9 @@ define Package/wifi-manager
 endef
 
 define Package/wifi-manager/description
-  Read-only Wi-Fi management API exposed as ubus object wifi.manager.
-  Provides Radio, Interface, Network and runtime status queries.
-endef
-
-define Package/wifi-manager-ui
-  SECTION:=net
-  CATEGORY:=Network
-  TITLE:=Wi-Fi management web UI
-  URL:=https://github.com/ziguayungui/cookie-packages
-  DEPENDS:=+wifi-manager +uhttpd
-  PKGARCH:=all
-endef
-
-define Package/wifi-manager-ui/description
-  Standalone static web UI for wifi-manager, served by uhttpd at
-  /wifi-manager/. Includes the rpcd ACL role for the UI.
+  Wi-Fi Manager backend exposed as ubus object wifi.manager.
+  Provides input validation, radio capability queries, transactional
+  Radio and Interface writes, confirmation, rollback and runtime verification.
 endef
 
 define Build/Compile
@@ -70,24 +54,4 @@ define Package/wifi-manager/prerm
 exit 0
 endef
 
-define Package/wifi-manager-ui/install
-	$(INSTALL_DIR) $(1)/www/wifi-manager
-	$(CP) ./web/. $(1)/www/wifi-manager/
-	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
-	$(INSTALL_DATA) ./acl/wifi-manager.json $(1)/usr/share/rpcd/acl.d/
-endef
-
-define Package/wifi-manager-ui/postinst
-#!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd restart
-exit 0
-endef
-
-define Package/wifi-manager-ui/prerm
-#!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd restart
-exit 0
-endef
-
 $(eval $(call BuildPackage,wifi-manager))
-$(eval $(call BuildPackage,wifi-manager-ui))

@@ -22,7 +22,7 @@
 	"status": {
 		"radio0": {
 			"up": true, "pending": false, "autostart": true, "disabled": false, "retry_setup_failed": false,
-			"config": { "channel": "36", "htmode": "HE80" },
+			"config": { "channel": "1", "htmode": "HE20" },
 			"interfaces": [
 				{ "section": "default_radio0", "ifname": "phy0-ap0", "config": { "ssid": "Home-5G", "key": "secret-value", "network": [ "lan" ] }, "vlans": [], "stations": [ { "section": "sta1" }, { "section": "sta2" } ] },
 				{ "section": "guest0", "ifname": "phy0-ap1", "vlans": [], "stations": [] }

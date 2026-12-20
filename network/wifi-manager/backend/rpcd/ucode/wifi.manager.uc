@@ -33,6 +33,80 @@ const HTMODES = {
 	'HT20': true, 'HT40': true, 'VHT20': true, 'VHT40': true, 'VHT80': true, 'VHT160': true,
 	'HE20': true, 'HE40': true, 'HE80': true, 'HE160': true
 };
+const WIRELESS_MODES = { ax: true, ac: true, n: true, legacy: true };
+const WIDTH_VALUES = [ 20, 40, 80, 160 ];
+
+function mode_htmode(mode, width) {
+	if (mode == 'legacy')
+		return width == 20 ? 'NOHT' : null;
+
+	let prefix = mode == 'ax' ? 'HE' : mode == 'ac' ? 'VHT' : mode == 'n' ? 'HT' : null;
+	return prefix ? `${prefix}${width}` : null;
+}
+
+function htmode_mode(htmode) {
+	if (!htmode || htmode == 'NONE' || htmode == 'NOHT')
+		return 'legacy';
+
+	if (substr(htmode, 0, 2) == 'HE')
+		return 'ax';
+
+	if (substr(htmode, 0, 3) == 'VHT')
+		return 'ac';
+
+	if (substr(htmode, 0, 2) == 'HT')
+		return 'n';
+
+	return 'legacy';
+}
+
+function wireless_mode_label(band, mode) {
+	if (band == '2g') {
+		if (mode == 'ax') return '11g/n/ax';
+		if (mode == 'n') return '11g/n';
+		if (mode == 'ac') return '11g/n/ac';
+		return '11g';
+	}
+
+	if (band == '5g') {
+		if (mode == 'ax') return '11a/n/ac/ax';
+		if (mode == 'ac') return '11a/n/ac';
+		if (mode == 'n') return '11a/n';
+		return '11a';
+	}
+
+	if (band == '6g')
+		return mode == 'ax' ? '11ax' : mode;
+
+	return mode;
+}
+
+function build_wireless_modes(band, htmodes) {
+	let modes = [];
+	let defs = [ [ 'ax', 'HE' ], [ 'ac', 'VHT' ], [ 'n', 'HT' ] ];
+
+	for (let d in defs) {
+		let widths = [];
+
+		for (let w in WIDTH_VALUES)
+			if (index(htmodes ?? [], `${d[1]}${w}`) >= 0)
+				push(widths, w);
+
+		if (length(widths) > 0)
+			push(modes, { id: d[0], label: wireless_mode_label(band, d[0]), widths: widths });
+	}
+
+	push(modes, { id: 'legacy', label: wireless_mode_label(band, 'legacy'), widths: [ 20 ] });
+	return modes;
+}
+
+function caps_has_mode(caps, id) {
+	for (let m in (caps.modes ?? []))
+		if (m.id == id)
+			return m;
+
+	return null;
+}
 
 let activeTask = null;
 let taskSeq = 0;
@@ -601,11 +675,22 @@ function verify_radio(st, name, disabled, channel, htmode) {
 	if (!r || r.pending === true || r.retry_setup_failed === true || r.up !== true)
 		return false;
 
-	if (channel != null && `${r.config?.channel ?? ''}` != `${channel}`)
+	if (channel != null && channel != 'auto' && `${r.config?.channel ?? ''}` != `${channel}`)
 		return false;
 
-	if (htmode != null && r.config?.htmode != htmode)
+	if (channel == 'auto' && `${r.config?.channel ?? ''}` != 'auto' && `${r.config?.channel ?? ''}` != '0')
 		return false;
+
+	if (htmode != null) {
+		let actual = r.config?.htmode ?? null;
+
+		if (htmode == 'NOHT') {
+			if (actual != null && actual != '' && actual != 'NONE' && actual != 'NOHT')
+				return false;
+		}
+		else if (actual != htmode)
+			return false;
+	}
 
 	return true;
 }
@@ -933,6 +1018,9 @@ function hash_flag(flags, name) {
 }
 
 function htmode_width(mode) {
+	if (!mode)
+		return 20;
+
 	if (index(mode, '160') >= 0) return 160;
 	if (index(mode, '80') >= 0) return 80;
 	if (index(mode, '40') >= 0) return 40;
@@ -963,6 +1051,8 @@ function find_cap_channel(channels, channel) {
 }
 
 function capabilities_async(radio, cb) {
+	let wl = read_wireless();
+	let band = wl[radio]?.band ?? null;
 	call_async('network.wireless', 'status', {}, function(sc, sd, se) {
 		let st = status_from_response(sc, sd, se);
 		let ifname = st.ok ? radio_interface_name(st, radio) : null;
@@ -1017,11 +1107,13 @@ function capabilities_async(radio, cb) {
 						cb({
 							ok: true,
 							radio: radio,
+							band: band,
 							ifname: ifname,
 							revision: config_revision(),
 							info: redact_secrets(info),
 							htmodes: info.htmodes ?? [],
 							hwmodes: info.hwmodes ?? [],
+							modes: build_wireless_modes(band, info.htmodes ?? []),
 							channels: channels,
 							txpowers: txpowers,
 							countries: countries,
@@ -1111,6 +1203,8 @@ const methods = {
 							band: sec.band ?? sec.hwmode ?? null,
 							channel: sec.channel ?? null,
 							htmode: sec.htmode ?? null,
+							mode: htmode_mode(sec.htmode ?? null),
+							width: htmode_width(sec.htmode ?? null),
 							country: sec.country ?? null,
 							txpower: sec.txpower ?? null,
 							disabled: sec.disabled === '1',
@@ -1287,9 +1381,9 @@ const methods = {
 		}
 	},
 
-	/* 修改 Radio：信道、带宽模式、启停、可选功率/国家码 */
+	/* 修改 Radio：工作模式、信道（含 auto）、通信宽度、启停、可选功率/国家码 */
 	set_radio: {
-		args: { name: '', base_revision: '', channel: 0, htmode: '', disabled: true, txpower: 0, country: '' },
+		args: { name: '', base_revision: '', channel: 0, htmode: '', mode: '', width: 0, disabled: true, txpower: 0, country: '' },
 		call: function(req) {
 			let a = req.args;
 			let wl = read_wireless();
@@ -1305,23 +1399,66 @@ const methods = {
 			if (a.channel != null) {
 				let ch = int(a.channel);
 
-				if (ch < 1 || ch > 196) {
-					req.reply(fail('invalid_channel', '信道必须在 1–196 之间'));
+				if (ch == 0 || (type(a.channel) == 'string' && a.channel == 'auto'))
+					channel = 'auto';
+				else if (ch != ch || ch < 1 || ch > 196) {
+					req.reply(fail('invalid_channel', '信道必须为 0（自动）或 1–196 之间的整数'));
 					return null;
 				}
-
-				channel = ch;
+				else
+					channel = ch;
 			}
 
 			let htmode = null;
+			let mode = null;
+			let width = null;
+			let hasHtmode = a.htmode != null && a.htmode != '';
+			let hasMode = a.mode != null && a.mode != '';
+			let hasWidth = a.width != null && a.width != '';
 
-			if (a.htmode != null && a.htmode != '') {
+			if (hasHtmode && (hasMode || hasWidth)) {
+				req.reply(fail('conflicting_radio_mode_args', 'htmode 与 mode/width 不能同时提交'));
+				return null;
+			}
+
+			if (hasMode || hasWidth) {
+				if (!hasMode || !hasWidth) {
+					req.reply(fail('invalid_radio_mode_width', 'mode 与 width 必须同时提供'));
+					return null;
+				}
+
+				if (type(a.mode) != 'string' || !WIRELESS_MODES[a.mode]) {
+					req.reply(fail('invalid_mode', '无线模式须为 ax、ac、n 或 legacy'));
+					return null;
+				}
+
+				let w = int(a.width);
+
+				if (index(WIDTH_VALUES, w) < 0) {
+					req.reply(fail('invalid_width', '通信宽度必须为 20、40、80 或 160 MHz'));
+					return null;
+				}
+
+				let derived = mode_htmode(a.mode, w);
+
+				if (!derived) {
+					req.reply(fail('invalid_mode_width', '当前无线模式不支持该通信宽度'));
+					return null;
+				}
+
+				mode = a.mode;
+				width = w;
+				htmode = derived;
+			}
+			else if (hasHtmode) {
 				if (!HTMODES[a.htmode]) {
 					req.reply(fail('invalid_htmode', '不支持的带宽模式'));
 					return null;
 				}
 
 				htmode = a.htmode;
+				mode = htmode_mode(a.htmode);
+				width = htmode_width(a.htmode);
 			}
 
 			let disabled = null;
@@ -1366,7 +1503,7 @@ const methods = {
 
 			let effDisabled = disabled != null ? disabled : (sec.disabled == '1');
 			let channelChanged = channel != null && `${channel}` != `${sec.channel ?? ''}`;
-			let htmodeChanged = htmode != null && htmode != (sec.htmode ?? '');
+			let htmodeChanged = htmode != null && ((htmode == 'NOHT' ? null : htmode) ?? '') != (sec.htmode ?? '');
 			let txpowerChanged = txpower != null && `${txpower}` != `${sec.txpower ?? ''}`;
 			let countryChanged = country != null && country != (sec.country ?? '');
 
@@ -1375,8 +1512,12 @@ const methods = {
 					if (channel != null)
 						cursor.set('wireless', a.name, 'channel', `${channel}`);
 
-					if (htmode != null)
-						cursor.set('wireless', a.name, 'htmode', htmode);
+					if (htmode != null) {
+						if (htmode == 'NOHT')
+							cursor.delete('wireless', a.name, 'htmode');
+						else
+							cursor.set('wireless', a.name, 'htmode', htmode);
+					}
 
 					if (disabled != null)
 						cursor.set('wireless', a.name, 'disabled', disabled ? '1' : '0');
@@ -1389,7 +1530,16 @@ const methods = {
 
 					return {
 						ok: true,
-						result: { radio: a.name, channel: channel, htmode: htmode, disabled: disabled, txpower: txpower, country: country },
+						result: {
+							radio: a.name,
+							channel: channel,
+							htmode: htmode == 'NOHT' ? null : htmode,
+							mode: mode,
+							width: width,
+							disabled: disabled,
+							txpower: txpower,
+							country: country
+						},
 						verify: function(st) {
 							return verify_radio(st, a.name, effDisabled, channel, htmode);
 						},
@@ -1400,8 +1550,14 @@ const methods = {
 							}
 
 							poll_info_verify(a.name, function(info) {
-								if (channelChanged && int(info.channel ?? 0) != channel)
-									return false;
+								if (channelChanged) {
+									if (channel == 'auto') {
+										if (int(info.channel ?? 0) < 1)
+											return false;
+									}
+									else if (int(info.channel ?? 0) != channel)
+										return false;
+								}
 
 								if (txpowerChanged && int(info.txpower ?? -1) != txpower)
 									return false;
@@ -1429,34 +1585,70 @@ const methods = {
 					return;
 				}
 
+				if (mode != null) {
+					let capMode = caps_has_mode(caps, mode);
+
+					if (!capMode) {
+						req.reply(fail('invalid_mode_for_radio', `无线模式 ${mode} 不被当前 Radio 支持`));
+						return;
+					}
+
+					if (index(capMode.widths, width) < 0) {
+						req.reply(fail('invalid_width_for_radio', `无线模式 ${capMode.label} 不支持 ${width} MHz 通信宽度`));
+						return;
+					}
+				}
+
 				if (channel != null || htmode != null) {
-					let effChannel = channel ?? int(caps.info?.channel ?? sec.channel ?? 0);
-					let effMode = htmode ?? caps.info?.htmode ?? sec.htmode ?? null;
-					let capCh = find_cap_channel(caps.channels, effChannel);
+					if (channel != null && channel != 'auto') {
+						let effChannel = channel ?? int(caps.info?.channel ?? sec.channel ?? 0);
+						let effMode = htmode ?? sec.htmode ?? caps.info?.htmode ?? null;
+						let capCh = find_cap_channel(caps.channels, effChannel);
 
-					if (!capCh) {
-						req.reply(fail('invalid_channel_for_radio', `信道 ${effChannel} 不在该 Radio 支持列表中`));
-						return;
+						if (!capCh) {
+							req.reply(fail('invalid_channel_for_radio', `信道 ${effChannel} 不在该 Radio 支持列表中`));
+							return;
+						}
+
+						if (capCh.restricted) {
+							req.reply(fail('channel_not_allowed', `信道 ${effChannel} 在当前地区码下受限`));
+							return;
+						}
+
+						if (capCh.dfs && `${channel}` != `${sec.channel ?? ''}`) {
+							req.reply(fail('dfs_not_supported', `信道 ${effChannel} 可能需要 DFS 检测，当前版本不允许切换到一个新的 DFS 信道`));
+							return;
+						}
+
+						if (htmode != null) {
+							if (htmode == 'NOHT') {
+								if (!caps_has_mode(caps, 'legacy')) {
+									req.reply(fail('invalid_htmode_for_radio', '该 Radio 不支持传统 11g/11a 模式'));
+									return;
+								}
+							}
+							else if (index(caps.htmodes, htmode) < 0) {
+								req.reply(fail('invalid_htmode_for_radio', `${htmode} 不在该 Radio 支持的带宽模式中`));
+								return;
+							}
+						}
+
+						if (effMode != null && !channel_supports_htmode(capCh, effMode)) {
+							req.reply(fail('invalid_channel_combination', `信道 ${effChannel} 不支持 ${effMode}`));
+							return;
+						}
 					}
-
-					if (capCh.restricted) {
-						req.reply(fail('channel_not_allowed', `信道 ${effChannel} 在当前地区码下受限`));
-						return;
-					}
-
-					if (capCh.dfs && channel != null && `${channel}` != `${sec.channel ?? ''}`) {
-						req.reply(fail('dfs_not_supported', `信道 ${effChannel} 可能需要 DFS 检测，当前版本不允许切换到一个新的 DFS 信道`));
-						return;
-					}
-
-					if (htmode != null && index(caps.htmodes, htmode) < 0) {
-						req.reply(fail('invalid_htmode_for_radio', `${htmode} 不在该 Radio 支持的带宽模式中`));
-						return;
-					}
-
-					if (effMode != null && !channel_supports_htmode(capCh, effMode)) {
-						req.reply(fail('invalid_channel_combination', `信道 ${effChannel} 不支持 ${effMode}`));
-						return;
+					else if (htmode != null) {
+						if (htmode == 'NOHT') {
+							if (!caps_has_mode(caps, 'legacy')) {
+								req.reply(fail('invalid_htmode_for_radio', '该 Radio 不支持传统 11g/11a 模式'));
+								return;
+							}
+						}
+						else if (index(caps.htmodes, htmode) < 0) {
+							req.reply(fail('invalid_htmode_for_radio', `${htmode} 不在该 Radio 支持的带宽模式中`));
+							return;
+						}
 					}
 				}
 

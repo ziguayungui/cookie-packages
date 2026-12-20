@@ -1,99 +1,130 @@
 # wifi-manager
 
-Reusable Wi-Fi management packages for OpenWrt. The backend is exposed through rpcd/ubus as `wifi.manager`. The bundled standalone UI is built with Vue 3 and the MIT-licensed Admin One template; it does not depend on LuCI.
+Reusable Wi-Fi management backend for OpenWrt 25.12+. It exposes rpcd/ubus object `wifi.manager`; it does not install a web UI by itself. The active management interface is `luci-app-wifi-manager` in the separate `cookie-packages-luci` repository.
 
-## Packages
+The earlier standalone Vue 3 / Admin One frontend (`wifi-manager-ui`) is no longer built or installed. It is kept in git branch `archive/admin-one-ui-r29` for reference. The backend remains UI-independent.
+
+## Package
 
 | Binary package | Contents | Dependencies |
 | --- | --- | --- |
-| `wifi-manager` | rpcd ucode backend, ubus object `wifi.manager`, configuration transaction and recovery | `rpcd`, `rpcd-mod-ucode`, `rpcd-mod-iwinfo`, `ucode-mod-{ubus,uci,fs,uloop,digest}` |
-| `wifi-manager-ui` | Static Admin One based SPA at `/wifi-manager/` and ACL for the UI | `wifi-manager`, `uhttpd` |
+| `wifi-manager` | rpcd ucode backend at `/usr/share/rpcd/ucode/wifi.manager.uc`, validation, capabilities, transaction/rollback and driver verification | `rpcd`, `rpcd-mod-ucode`, `rpcd-mod-iwinfo`, `ucode-mod-{ubus,uci,fs,uloop,digest}` |
 
-Install `wifi-manager` alone when another frontend owns the UI and permissions. Install `wifi-manager-ui` for the bundled management interface. Native LuCI pages and ACL are maintained separately in `cookie-packages-luci`.
+Install `luci-app-wifi-manager` from `cookie-packages-luci` for the LuCI pages and ACL. It depends on `wifi-manager` only, not on the archived UI package.
 
 ## Source layout
 
 ```text
 backend/rpcd/ucode/wifi.manager.uc   backend methods and recovery logic
-frontend/                             Vue 3 + Admin One source, package-lock and Vite config
-web/                                  production build installed as /www/wifi-manager/
-acl/wifi-manager.json                ACL role installed by wifi-manager-ui
-scripts/verify-readonly.sh           on-device read-only verification helper
+scripts/verify-readonly.sh           on-device read-only data collection helper
 tests/                                offline ucode tests, mocks and fixtures
 ```
 
-## Standalone UI
+## Radio parameter model
 
-Open `http://<router>/wifi-manager/`. The UI has three views:
+The API now models the GL.iNet-style Radio fields explicitly instead of asking the caller to construct an `htmode` string:
 
-- **概览** — radios, hardware, runtime state, interface count and connected stations;
-- **Radio 配置** — channel, channel width/modulation and enable/disable;
-- **Wi-Fi 接口** — list, create, edit, enable/disable and delete AP interfaces, including SSID, password, encryption, hidden flag and Network association.
+| Field | Values | Notes |
+| --- | --- | --- |
+| `band` | `2g`, `5g` (read-only) | Physical Radio band; fixed by hardware/UCI |
+| `mode` | `ax`, `ac`, `n`, `legacy` | UI labels are `11g/n/ax`, `11g/n`, `11g` on 2.4 GHz and `11a/n/ac/ax`, `11a/n/ac`, `11a/n`, `11a` on 5 GHz |
+| `width` | `20`, `40`, `80`, `160` MHz | Allowed set depends on Radio, mode and channel flags; `legacy` supports 20 MHz only |
+| `channel` | `auto` in read results, integer `0` in write requests meaning automatic, or `1–196` | `0` is the OpenWrt auto-channel convention; manual choices exclude restricted and DFS channels; auto lets the driver choose |
 
-The login form uses the router's rpcd session (`root` by default). If the router has no root password set, rpcd accepts a login for root regardless of the submitted password — set a root password before exposing the router to an untrusted network. The session token is kept in `sessionStorage`, never `localStorage`.
+`radios` returns both the raw UCI-compatible `htmode` (or `null` for legacy) and the derived friendly fields:
 
-Every configuration mutation:
+```json
+{
+  "name": "radio0", "band": "2g", "channel": "1",
+  "htmode": "HE20", "mode": "ax", "width": 20,
+  "disabled": false, "runtime": { "up": true }
+}
+```
 
-1. checks the submitted SHA-256 `base_revision` against `/etc/config/wireless`;
-2. validates the operation and rejects ineligible Networks;
-3. writes only the managed UCI fields and commits;
-4. calls `network reload`, verifies the netifd runtime state and uses iwinfo to verify changed channel, power and country values against the driver;
-5. returns `pending_confirm` with a 60 second deadline and a server-computed `remaining` value;
-6. keeps the new configuration only after confirmation. Timeout or explicit rollback restores the original file and reloads the network.
+`capabilities {radio}` returns:
 
-While a task is pending, other mutations are rejected as busy. If an external writer changes the configuration during a transaction, restore stops with a `conflict` result instead of overwriting that change. The recovery state is in the rpcd process; a rpcd restart during an unconfirmed task does not retain the in-memory rollback timer.
+- `band`, `ifname`, `info` (redacted iwinfo data), `htmodes`, `hwmodes`;
+- `modes`: `[{ "id": "ax", "label": "11g/n/ax", "widths": [20, 40] }, ...]` derived from the Radio's actual `info.htmodes`;
+- `channels`: actual frequencies with `restricted`, `active`, `flags`, plus `dfs` classification;
+- `txpowers` and `countries` accepted by the driver;
+- `freqlist_error`, `txpowerlist_error`, `countrylist_error` if a driver query fails.
 
-The standalone UI validates SSID bytes/control characters, password range and ASCII, allowed Network membership and radio/channel/mode choices before submission. Server-side validation errors, including stale-revision conflicts, are shown inside the open dialog. The countdown uses the server-provided `remaining` value and is not affected by browser clock skew.
+### Mode/width write mapping
 
-## API
+| `mode` | `width` | UCI `option htmode` |
+| --- | --- | --- |
+| `ax` | 20 / 40 / 80 / 160 | `HE20` / `HE40` / `HE80` / `HE160` |
+| `ac` | 20 / 40 / 80 / 160 | `VHT20` / `VHT40` / `VHT80` / `VHT160` |
+| `n` | 20 / 40 | `HT20` / `HT40` |
+| `legacy` | 20 | remove `option htmode` (hostapd `hw_mode=g` on 2.4 GHz, `hw_mode=a` on 5 GHz) |
 
-Read-only methods:
+`set_radio` accepts either the new `mode + width` pair or the legacy raw `htmode` argument, never both. `mode` and `width` must be submitted together. The legacy path is retained for compatibility/tests; the LuCI page uses `mode + width`.
+
+Validation before writing:
+
+- radio must exist;
+- `channel=0` → auto; other channel values must be numeric integers in `1–196` and present in the Radio capability list;
+- manual restricted channels return `channel_not_allowed`; newly selected DFS channels return `dfs_not_supported`; auto channel is allowed and lets the system select;
+- `mode` must be supported by that Radio; `width` must be supported for the chosen mode;
+- channel + mode/width combination must be allowed by channel flags (`invalid_channel_combination`);
+- driver-supported TX power and country lists are checked;
+- after applying, netifd runtime state and (for changed channel/TX power/country) iwinfo state are verified; unmatched values auto-rollback.
+
+`radios.runtime.channel` is netifd's configured runtime field and can remain `auto`; the actual selected channel is available as `capabilities.info.channel` (and is displayed by the LuCI UI). Legacy removal of `htmode` was verified on hardware: hostapd has no `ieee80211n/ac/ax`, and `iwinfo` reports HT Mode `null`.
+
+## API methods
+
+Read-only:
 
 | Method | Purpose |
 | --- | --- |
-| `capabilities {radio}` | iwinfo info, hardware name, HT modes, channels (with restricted/DFS flags), supported TX power values and country codes |
-| `radios` | Radio configuration, runtime and iwinfo device names |
-| `interfaces` | `wifi-iface` configuration, runtime and Network eligibility |
+| `capabilities {radio}` | Radio hardware capability, bands/modes/widths, channels, TX power and country lists |
+| `radios` | Radio configuration plus `mode`, `width`, raw `htmode`, runtime and iwinfo device names |
+| `interfaces` | `wifi-iface` config, runtime and Network eligibility |
 | `networks` | Network list with `allow` / `deny` / `unknown` eligibility |
 | `status` | Radio and interface runtime summary plus pending task (`phase`, `deadline`, `remaining`, `error`) |
 | `_probe` | Diagnostic probe; secret fields are recursively replaced with `[redacted]` |
 
-Mutation and task methods:
+Writes and task lifecycle:
 
 | Method | Purpose |
 | --- | --- |
-| `set_radio {base_revision, name, channel?, htmode?, disabled?, txpower?, country?}` | Update Radio configuration |
+| `set_radio {name, base_revision, channel?, mode?, width?, htmode?, disabled?, txpower?, country?}` | Update Radio fields; channel `0` means auto; `mode+width` and raw `htmode` are mutually exclusive |
 | `create_interface {base_revision, device, ssid, network, encryption, key, hidden, disabled}` | Create a named AP interface |
-| `update_interface {section, base_revision, ...}` | Update an AP interface; blank key preserves the existing password |
-| `set_interface_enabled {section, base_revision, enabled}` | Enable or disable an AP interface |
-| `delete_interface {section, base_revision}` | Delete an AP interface; the last interface cannot be deleted |
-| `confirm {task}` | Keep the applied configuration |
-| `rollback {task}` | Restore the configuration captured before the task |
+| `update_interface {section, base_revision, ...}` | Update an AP interface; blank key preserves existing password |
+| `set_interface_enabled {section, base_revision, enabled}` | Enable/disable interface |
+| `delete_interface {section, base_revision}` | Delete interface; the last configured interface cannot be deleted |
+| `confirm {task}` | Keep applied configuration |
+| `rollback {task}` | Restore the snapshot captured before the task |
 
-Before writing, `set_radio` validates the radio/channel/HT-mode combination against `capabilities`, rejects restricted or newly selected DFS channels, and validates TX power and country against the driver lists. `create_interface`/`update_interface` validate SSID bytes, encryption, password, radio state and Network eligibility; at most 32 configured Wi-Fi interfaces are allowed. Creating/enabling an interface on an administratively disabled Radio is rejected with `radio_disabled`. The last remaining Wi-Fi interface cannot be deleted.
+Interface limits and validation: stable named sections (`wm_<time>_<n>`), 32-interface configuration cap, SSID 1–32 UTF-8 bytes without control characters, password 8–63 printable ASCII for encrypted modes, five encryption modes (`none`, `psk2`, `psk-mixed`, `sae-mixed`, `sae`), only existing eligible Networks, no enabling an interface on an administratively disabled Radio. Deleting the last configured interface is rejected.
 
-Network association only accepts an existing Network judged eligible. This package does not create Bridge, VLAN, DHCP or firewall rules. Password fields are never returned; interfaces expose `key_present` only. `set_radio` optionally accepts `txpower` and `country`; both are validated against driver lists and post-apply driver state. If a driver accepts the UCI value but does not reflect it (observed for TX power on this MT7916AN unit), the task fails with `apply_failed`, sets `rolled_back: true`, and restores the previous configuration.
+Network association only accepts an existing Network judged eligible. This package does not create Bridge, VLAN, DHCP or firewall rules. Password fields are never returned; interfaces expose `key_present` only.
+
+## Transaction semantics and limits
+
+Every mutation:
+
+1. checks the submitted SHA-256 `base_revision` against `/etc/config/wireless`;
+2. validates request syntax and Radio/Network constraints, including driver capability preflight;
+3. writes only managed UCI fields and commits;
+4. calls `network reload`, checks netifd state, and for driver-visible changed fields checks `iwinfo`;
+5. returns `pending_confirm` with a 60 second deadline and server-computed `remaining`;
+6. keeps configuration only after confirmation; timeout or rollback restores the original file and reloads.
+
+While a task is pending, other mutations return `busy`. If an external writer changes the configuration during a task, restore stops with `conflict` instead of overwriting that change. `confirm` validates the task id/deadline but does not currently compare the live revision with `written_revision`; external changes before confirm are a known gap.
+
+The transaction snapshot and timer are in rpcd process memory only. rpcd restart, crash or power loss during an unconfirmed task loses the rollback timer/snapshot. Persistent journal and boot recovery are not yet implemented.
 
 ## Build
 
-The repository includes the production `web/` assets, so building the OpenWrt package does not require Node.js:
+The repository contains no frontend assets and does not need Node.js:
 
 ```sh
 make package/wifi-manager/compile V=s
-make package/wifi-manager-ui/compile V=s
 ```
 
-Rebuild the frontend from source with Node 20.19+ or 22.12+:
-
-```sh
-cd frontend
-npm ci
-npm run build
-cd ..
-rm -rf web && cp -a frontend/dist web
-```
-
-The 25.12 build produces `wifi-manager-0.1.0-r29.apk` and `wifi-manager-ui-0.1.0-r29.apk` as `noarch` packages.
+Produces `wifi-manager-0.1.0-r31.apk` as a `noarch` package. The LuCI frontend is built in `cookie-packages-luci`.
 
 ## Offline tests
 
@@ -101,28 +132,30 @@ The 25.12 build produces `wifi-manager-0.1.0-r29.apk` and `wifi-manager-ui-0.1.0
 UCODE=/path/to/ucode sh tests/run.sh
 ```
 
-The ucode interpreter must support `-L` and `-F`. Stubs cover `fs`, `uci`, `ubus`, `uloop` and `digest`. The suite currently has 66 checks for read mapping, Network eligibility, radio capabilities, input validation (including radio/channel/mode/power/country/interface-limit/last-interface guards), probe redaction and unavailable-subsystem behavior.
+The ucode interpreter must support `-L` and `-F`. Current suite: 78 passing checks covering read mapping, Network eligibility, Radio capabilities/mode widths, input validation, interface limits, redaction and degraded ubus behavior. `tests/fixtures/filogic-7981.json` is a generic dual-radio fixture; the target Airoha/MT7916AN validation used real device data.
 
 ## On-device verification
 
-The real-device verification was run on FiberHome HG5585F CU (Airoha AN7581, aarch64 Cortex-A53), PonWrt snapshot with Linux 6.18.60 and two MediaTek MT7916AN radios. Read endpoints returned real `radio0` (2g / channel 1 / HE20) and `radio1` (5g / channel 36 / HE80) state. The final verification pass covered:
+Target: FiberHome HG5585F CU (Airoha AN7581, aarch64 Cortex-A53), PonWrt snapshot with Linux 6.18.60, two MediaTek MT7916AN radios (2.4 GHz + 5 GHz), `wpa_supplicant`/`hostapd` package with HE support.
 
-- 39 invalid/edge API cases across every read/write method (missing radios/sections, SSID byte lengths and control characters, key length/ASCII, encryption, Network allow/deny, channel/HT mode/DFS/restricted channel, TX power, country, revision, unknown task, missing boolean);
-- valid interface creates at SSID 32-byte and password 8/63-character boundaries, UTF-8 SSIDs, all five encryption modes (`none`, `psk2`, `psk-mixed`, `sae-mixed`, `sae`), hidden/disabled creation, enable, rollback and cleanup;
-- Radio channel change and iwinfo-verified revert, driver-verified country change/revert, disabled-radio capability refusal, re-enable, busy rejection while pending, TX power acceptance/rollback behavior, and auto-timeout rollback;
-- through both the standalone UI and native LuCI page: empty/multibyte/control SSID errors, short/long/non-ASCII password errors, only-allowed Network options, pending state/disabled controls/countdown based on server `remaining`, stale-revision conflict shown in the open dialog, blank-password keep, disable/enable, delete rollback and confirmation, open/hidden/disabled interface creation, Radio channel selection and Radio disable/enable checkboxes, and a full 60-second timeout that removed the temporary interface, restored the original revision and cleared the task.
+Verified during the parameter update:
 
-Configuration was restored to the original wireless setup (SHA-256 `35d4b624a120877e6ff70fd503ffe1f29322ae8036f83e461c1261c804604791`) after testing.
+- capabilities exposed mode choices `11g/n/ax`, `11g/n`, `11g` on radio0 and `11a/n/ac/ax`, `11a/n/ac`, `11a/n`, `11a` on radio1, with widths `20/40` and `20/40/80/160` respectively;
+- `mode=n, width=40` wrote `HT40`; `mode=ax, width=80` wrote `HE80`; `mode=ac, width=80` wrote `VHT80`; `mode=ax, width=160` applied `HE160` (driver/hostapd confirmation via `iwinfo`/hostapd config);
+- `mode=legacy, width=20` removed `option htmode`; hostapd ran `hw_mode=g` without `ieee80211n/ac/ax` on 2.4 GHz, and iwinfo reported no HT mode;
+- `channel=0`/auto applied on both Radio0 and Radio1; the driver selected channel 8 on 2.4 GHz and channel 48 on 5 GHz, while configured value remained `auto`;
+- invalid mode (`g`), invalid width (`30`), `legacy` width 40, unsupported per-radio width, conflicting `htmode` + `mode/width`, and missing pair fields returned structured errors; tests added.
+- `mode=ax, width=160` on channel 36 produced active `HE160`; as with GL.iNet guidance, 160 MHz can occupy DFS spectrum even when a non-DFS primary channel is chosen.
 
-`scripts/verify-readonly.sh` remains available for collecting raw ubus/UCI output without changing configuration. It writes to `/tmp/wifi-manager-verify/` and does not read wireless keys.
+Earlier device verification covered interface CRUD/rollback/confirmation, timeout auto-rollback, all five encryptions, SSID/key boundaries, hidden/disabled interfaces, stale revision conflict, busy exclusion, and restored config hash `35d4b624a120877e6ff70fd503ffe1f29322ae8036f83e461c1261c804604791`.
 
-## Constraints and known limits
+## Known gaps relative to GL.iNet / production
 
-- Native LuCI pages are implemented in `cookie-packages-luci` and call the same `wifi.manager` API/session. The standalone Admin One UI remains the default product interface.
-- Radio channel, bandwidth and enable/disable are editable in both UIs. TX power and country are API-supported optional fields, validated and post-verified, but shown as read-only driver information in the current UIs; a driver that ignores a TX-power change causes `apply_failed` with automatic rollback.
-- The standalone UI has a non-blocking Chromium console hint about password-form username autofill; it does not affect validation or requests. The hidden username field is present but Chromium still emits this verbose diagnostic in some versions. (Known low-priority polish.)
-- `revision` is SHA-256 of `/etc/config/wireless`. The rollback snapshot is held only in rpcd memory while a task is pending; reboot/rpcd-restart recovery is not yet implemented.
-- Interface creation uses stable named UCI sections (`wm_<time>_<n>`). UCI `section` is the association key; `ifname` is runtime-only.
-- `ubus.defer()` returns `null` without invoking its callback when an object is unavailable. The backend converts this into structured failure results.
-- rpcd `reload` does not replace an already-loaded ucode plugin; package scripts restart rpcd on install/upgrade/removal.
-- In ucode, `type(true)` is `bool` and `type(1)` is `int`; rpcd Boolean arguments may arrive as int8 and are normalized by the backend.
+- Manual DFS channel selection is not supported; auto channel and width 160 can still result in DFS spectrum use.
+- TX power is API-checked and read-only in the UI; changing it is driver-dependent (one attempt on MT7916AN rolled back when the driver did not reflect the value). No per-transmit-power UI control.
+- Country/region is read-only in the UI.
+- No randomized BSSID, per-band guest/IoT provisioning, VLAN/DHCP/firewall orchestration, QR code or channel scan/optimization UI yet.
+- 6 GHz / EHT (Wi-Fi 7) is not modeled; current mode labels cover 2.4/5 GHz up to HE.
+- Broadcast changes call global `network reload`, which can briefly disconnect wireless clients; the UI confirmation step protects accidental loss but 60 seconds may be short when reconnecting over Wi-Fi.
+- No independent client-association/internet test; no 32-BSS hardware stress test.
+- Backend is one `wifi.manager.uc` file (~2000 lines); split into modules and add persistent transaction tests as the next engineering step.

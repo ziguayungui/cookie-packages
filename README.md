@@ -16,9 +16,11 @@ Release builds should pin a tag or commit instead of following `main`.
 
 ## Packages
 
-| Source directory | Binary packages | Purpose |
+| Source directory | Binary package | Purpose |
 | --- | --- | --- |
-| `network/wifi-manager` | `wifi-manager`, `wifi-manager-ui` | Wi-Fi management API and standalone web UI |
+| `network/wifi-manager` | `wifi-manager` | Wi-Fi management backend exposed through rpcd/ubus as `wifi.manager` |
+
+The active management frontend is `luci-app-wifi-manager` in `cookie-packages-luci` and runs inside LuCI. The earlier standalone Admin One UI (`wifi-manager-ui`) is no longer delivered; its source is preserved on branch `archive/admin-one-ui-r29`.
 
 Each package directory carries its own README, source, tests and build rules. Product and firmware documentation lives outside this package repository.
 
