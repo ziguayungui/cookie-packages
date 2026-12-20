@@ -121,6 +121,23 @@ let s0 = find(s.value.radios, x => x.name == 'radio0');
 ok(length(s0.interfaces) == 2, '状态汇总含每接口');
 ok(s0.interfaces[0].section != null && s0.interfaces[0].ifname != null, '接口含 section 与 ifname');
 
+printf('\n[capabilities]\n');
+let caps = invoke('capabilities', { radio: 'radio0' });
+ok(caps.error == null && caps.value.ok == true, 'capabilities 成功');
+ok(caps.value.ifname == 'phy0-ap0', 'capabilities 使用运行接口查询');
+ok(length(caps.value.htmodes) == 4, 'capabilities 返回 htmodes');
+ok(length(caps.value.channels) == 3, 'capabilities 返回 freqlist 信道');
+
+printf('\n[写入前校验]\n');
+let badssid = invoke('create_interface', { base_revision: 'x', device: 'radio0', ssid: '', network: 'lan', encryption: 'psk2', key: '12345678', hidden: false, disabled: false });
+ok(badssid.value.code == 'invalid_ssid', '拒绝空 SSID');
+let badkey = invoke('create_interface', { base_revision: 'x', device: 'radio0', ssid: 'Test', network: 'lan', encryption: 'psk2', key: 'short', hidden: false, disabled: false });
+ok(badkey.value.code == 'invalid_key', '拒绝过短密码');
+let badnet = invoke('create_interface', { base_revision: 'x', device: 'radio0', ssid: 'Test', network: 'wan', encryption: 'psk2', key: '12345678', hidden: false, disabled: false });
+ok(badnet.value.code == 'network_not_eligible', '拒绝关联 WAN');
+let badch = invoke('set_radio', { name: 'radio0', base_revision: 'x', channel: 200 });
+ok(badch.value.code == 'invalid_channel', '拒绝非法信道');
+
 printf('\n[降级：ubus 不可用]\n');
 global.fixtures.statys = global.fixtures.status;
 delete global.fixtures.status;

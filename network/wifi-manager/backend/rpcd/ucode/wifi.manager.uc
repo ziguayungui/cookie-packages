@@ -18,11 +18,24 @@
 
 const fs = require('fs');
 const uci = require('uci');
+const digest = require('digest');
 const ubus = require('ubus').connect();
 const uloop = require('uloop');
 
 const WIRELESS = 'wireless';
 const WIRELESS_FILE = '/etc/config/wireless';
+const PENDING_TIMEOUT = 60;
+const ENCRYPTIONS = {
+	'psk2': true, 'psk-mixed': true, 'sae-mixed': true, 'sae': true, 'none': true
+};
+const HTMODES = {
+	'HT20': true, 'HT40': true, 'VHT20': true, 'VHT40': true, 'VHT80': true, 'VHT160': true,
+	'HE20': true, 'HE40': true, 'HE80': true, 'HE160': true
+};
+
+let activeTask = null;
+let taskSeq = 0;
+let sectionSeq = 0;
 
 // 明确允许挂接无线 AP 的 Network 白名单。首轮留空：仅依赖固定规则判定。
 const NETWORK_ALLOWLIST = {};
@@ -95,17 +108,42 @@ function iwinfo_device_list(data) {
 }
 
 /**
- * 配置修订标识：size+mtime。
- * 局限：同一秒内等长改写无法区分。首轮可接受，写入闭环上线前需换内容摘要。
+ * 配置修订标识：整份 /etc/config/wireless 的 SHA-256。
+ * 同一秒、等长改写也能区分；不返回文件内容或密码。
  */
 function config_revision() {
 	try {
-		let st = fs.stat(WIRELESS_FILE);
-		return `size=${st.size};mtime=${st.mtime}`;
+		return digest.sha256_file(WIRELESS_FILE);
 	}
 	catch (e) {
 		return null;
 	}
+}
+
+function read_raw_config() {
+	try {
+		let s = fs.readfile(WIRELESS_FILE);
+		return type(s) == 'string' ? s : null;
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function task_summary() {
+	if (!activeTask)
+		return null;
+
+	let t = {
+		id: activeTask.id,
+		phase: activeTask.phase,
+		deadline: activeTask.deadline ?? null
+	};
+
+	if (activeTask.error)
+		t.error = activeTask.error;
+
+	return t;
 }
 
 /**
@@ -346,6 +384,508 @@ function read_networks(wifi_networks) {
 	return { ok: true, networks: networks };
 }
 
+
+function fail(code, error, extra) {
+	let r = { ok: false, code: code, error: error };
+
+	if (extra != null)
+		for (let k in extra)
+			r[k] = extra[k];
+
+	return r;
+}
+
+function bool_value(value, fallback) {
+	if (type(value) == 'bool')
+		return value;
+
+	/* rpcd ucode 的 Boolean 参数以 BLOBMSG_TYPE_INT8 传入，可能转为整数 */
+	if (type(value) == 'int' || type(value) == 'double')
+		return value != 0;
+
+	if (type(value) == 'string') {
+		if (value == '1' || value == 'true')
+			return true;
+		if (value == '0' || value == 'false')
+			return false;
+	}
+
+	return fallback;
+}
+
+function is_ssid_valid(ssid) {
+	if (type(ssid) != 'string')
+		return false;
+
+	let n = length(ssid);
+
+	if (n < 1 || n > 32)
+		return false;
+
+	if (match(ssid, /[\n\r\t]/) != null)
+		return false;
+
+	for (let i = 0; i < n; i++) {
+		let c = ord(ssid, i);
+
+		if (c < 32 || c == 127)
+			return false;
+	}
+
+	return true;
+}
+
+function is_key_valid(key) {
+	return type(key) == 'string' &&
+		match(key, /^[ -~]{8,63}$/) != null;
+}
+
+function current_network_users(wl) {
+	let users = {};
+
+	for (let k in wl) {
+		if (!is_wifi_iface(wl[k]))
+			continue;
+
+		for (let n in network_list(wl[k].network))
+			users[n] = true;
+	}
+
+	return users;
+}
+
+function network_check(name, users) {
+	if (type(name) != 'string' || name == '')
+		return fail('network_required', '必须选择一个现有 Network');
+
+	let nets = read_networks(users ?? {});
+
+	if (!nets.ok)
+		return fail('network_read_failed', nets.error);
+
+	for (let n in nets.networks) {
+		if (n.name != name)
+			continue;
+
+		if (n.eligibility != 'allow')
+			return fail('network_not_eligible', `Network ${name} 不允许关联 AP`, { reasons: n.reasons });
+
+		return { ok: true, network: n };
+	}
+
+	return fail('network_not_found', `Network ${name} 不存在`);
+}
+
+function set_encryption(cursor, section, encryption, key, existing) {
+	if (!ENCRYPTIONS[encryption])
+		return fail('invalid_encryption', '不支持的加密方式');
+
+	cursor.set('wireless', section, 'encryption', encryption);
+
+	if (encryption == 'none') {
+		cursor.delete('wireless', section, 'key');
+		cursor.delete('wireless', section, 'ieee80211w');
+		return { ok: true };
+	}
+
+	let has_existing = existing && existing.key != null && existing.key != '';
+
+	if (key != null && key != '') {
+		if (!is_key_valid(key))
+			return fail('invalid_key', '密码须为 8–63 位可打印 ASCII 字符');
+
+		cursor.set('wireless', section, 'key', key);
+	}
+	else if (!has_existing) {
+		return fail('key_required', '该加密方式需要设置密码');
+	}
+
+	if (encryption == 'sae')
+		cursor.set('wireless', section, 'ieee80211w', '2');
+	else if (encryption == 'sae-mixed')
+		cursor.set('wireless', section, 'ieee80211w', '1');
+	else
+		cursor.delete('wireless', section, 'ieee80211w');
+
+	return { ok: true };
+}
+
+function mutate_wireless(fn) {
+	let cursor = uci.cursor();
+
+	try {
+		if (!cursor.load('wireless'))
+			return fail('uci_load_failed', '无法读取 wireless 配置');
+
+		let res = fn(cursor);
+
+		if (!res.ok)
+			return res;
+
+		if (!cursor.save('wireless') || !cursor.commit('wireless'))
+			return fail('uci_commit_failed', 'UCI 写入失败');
+
+		return res;
+	}
+	catch (e) {
+		return fail('uci_error', `${e}`);
+	}
+}
+
+function reload_network(cb) {
+	call_async('network', 'reload', {}, function(code, data, err) {
+		let e = call_error(code, err);
+		cb(e == null, e);
+	});
+}
+
+function radio_from_status(st, name) {
+	if (!st.ok || type(st.radios[name]) != 'object')
+		return null;
+
+	return st.radios[name];
+}
+
+function interface_in_status(st, section) {
+	if (!st.ok)
+		return null;
+
+	for (let rname in st.radios) {
+		let r = st.radios[rname];
+
+		if (type(r) != 'object')
+			continue;
+
+		for (let it in (r.interfaces ?? []))
+			if (it.section == section)
+				return it;
+	}
+
+	return null;
+}
+
+function verify_interface(st, section, device, enabled, ssid) {
+	let r = radio_from_status(st, device);
+
+	if (!r || r.pending === true || r.retry_setup_failed === true)
+		return false;
+
+	let it = interface_in_status(st, section);
+
+	if (!enabled)
+		return it == null;
+
+	if (!r.up || it == null)
+		return false;
+
+	let cur = it.config?.ssid;
+
+	if (type(cur) == 'array')
+		cur = cur[0] ?? '';
+
+	return ssid == null || cur == ssid;
+}
+
+function verify_radio(st, name, disabled, channel, htmode) {
+	let r = radio_from_status(st, name);
+
+	if (disabled)
+		return !r || (r.up !== true && r.pending !== true && r.retry_setup_failed !== true);
+
+	if (!r || r.pending === true || r.retry_setup_failed === true || r.up !== true)
+		return false;
+
+	if (channel != null && `${r.config?.channel ?? ''}` != `${channel}`)
+		return false;
+
+	if (htmode != null && r.config?.htmode != htmode)
+		return false;
+
+	return true;
+}
+
+function verify_stable(st) {
+	if (!st.ok)
+		return false;
+
+	for (let name in st.radios) {
+		let r = st.radios[name];
+
+		if (type(r) != 'object')
+			continue;
+
+		if (r.pending === true || r.retry_setup_failed === true)
+			return false;
+	}
+
+	return true;
+}
+
+function poll_verify(verify, remaining, interval, cb) {
+	call_async('network.wireless', 'status', {}, function(code, data, err) {
+		let st = status_from_response(code, data, err);
+		let matched = false;
+
+		try {
+			matched = st.ok && verify(st) === true;
+		}
+		catch (e) {
+			matched = false;
+		}
+
+		if (matched) {
+			cb({ ok: true, state: st });
+			return;
+		}
+
+		if (remaining <= 1) {
+			cb({ ok: false, error: st.ok ? '运行状态未达到预期' : st.error });
+			return;
+		}
+
+		uloop.timer(interval, function() {
+			poll_verify(verify, remaining - 1, interval, cb);
+		});
+	});
+}
+
+function restore_original(task, cb) {
+	let cur = config_revision();
+
+	if (cur != task.written_revision) {
+		cb(fail('conflict', '事务期间配置被外部修改，已停止自动恢复', { current_revision: cur }));
+		return;
+	}
+
+	let written = null;
+
+	try {
+		written = fs.writefile(WIRELESS_FILE, task.original);
+	}
+	catch (e) {
+		cb(fail('restore_failed', `${e}`));
+		return;
+	}
+
+	if (written == null) {
+		cb(fail('restore_failed', '无法写入 wireless 配置快照'));
+		return;
+	}
+
+	if (config_revision() != task.original_revision) {
+		cb(fail('restore_failed', '恢复后的配置校验不一致', { current_revision: config_revision() }));
+		return;
+	}
+
+	reload_network(function(ok, err) {
+		if (!ok) {
+			cb(fail('restore_reload_failed', `配置已恢复但 network reload 失败：${err}`));
+			return;
+		}
+
+		poll_verify(verify_stable, 30, 250, function(v) {
+			if (!v.ok) {
+				cb(fail('restore_verify_failed', `恢复后运行状态不稳定：${v.error}`));
+				return;
+			}
+
+			cb({ ok: true, rolled_back: true, revision: task.original_revision });
+		});
+	});
+}
+
+function rollback_after_failure(task, error, cb) {
+	task.timer = null;
+	task.phase = 'rolling_back';
+
+	restore_original(task, function(r) {
+		if (r.ok) {
+			activeTask = null;
+			cb(fail('apply_failed', error, { rolled_back: true, revision: r.revision }));
+		}
+		else {
+			task.phase = 'recovery_failed';
+			task.error = r.error;
+			cb(fail('apply_failed', error, {
+				rolled_back: false,
+				recovery_phase: task.phase,
+				rollback_error: r.error,
+				current_revision: config_revision()
+			}));
+		}
+	});
+}
+
+function timed_rollback(taskId) {
+	let task = activeTask;
+
+	if (!task || task.id != taskId || task.phase != 'pending_confirm')
+		return;
+
+	task.timer = null;
+	task.phase = 'rolling_back';
+
+	restore_original(task, function(r) {
+		if (r.ok) {
+			activeTask = null;
+		}
+		else {
+			task.phase = 'conflict';
+			task.error = r.error;
+		}
+	});
+}
+
+function run_mutation(req, base_revision, mutate) {
+	if (activeTask) {
+		req.reply(fail('busy', '已有配置任务正在执行', { task: task_summary() }));
+		return null;
+	}
+
+	let original = read_raw_config();
+	let current = config_revision();
+
+	if (original == null || current == null) {
+		req.reply(fail('config_unavailable', '无法读取 /etc/config/wireless'));
+		return null;
+	}
+
+	if (type(base_revision) != 'string' || base_revision == '') {
+		req.reply(fail('revision_required', '缺少 base_revision'));
+		return null;
+	}
+
+	if (base_revision != current) {
+		req.reply(fail('conflict', '配置已被其他入口修改，请重新载入', { current_revision: current }));
+		return null;
+	}
+
+	let m = mutate(current);
+
+	if (!m.ok) {
+		req.reply(m);
+		return null;
+	}
+
+	let written = config_revision();
+
+	if (written == null || written == current) {
+		req.reply(fail('no_change', '配置未发生变化'));
+		return null;
+	}
+
+	let task = {
+		id: sprintf('%d-%d', time(), ++taskSeq),
+		phase: 'applying',
+		original: original,
+		original_revision: current,
+		written_revision: written,
+		deadline: null,
+		timer: null,
+		verify: m.verify,
+		result: m.result ?? {}
+	};
+	activeTask = task;
+
+	let ticket = req.defer();
+
+	reload_network(function(ok, err) {
+		if (!ok) {
+			rollback_after_failure(task, `network reload 失败：${err}`, function(res) {
+				req.reply(res);
+			});
+			return;
+		}
+
+		poll_verify(task.verify, 40, 300, function(v) {
+			if (!v.ok) {
+				rollback_after_failure(task, `无线运行状态验证失败：${v.error}`, function(res) {
+					req.reply(res);
+				});
+				return;
+			}
+
+			task.phase = 'pending_confirm';
+			task.deadline = time() + PENDING_TIMEOUT;
+			task.timer = uloop.timer(PENDING_TIMEOUT * 1000, function() {
+				timed_rollback(task.id);
+			});
+
+			req.reply({
+				ok: true,
+				status: 'pending_confirm',
+				task: task.id,
+				timeout: PENDING_TIMEOUT,
+				deadline: task.deadline,
+				revision: task.written_revision,
+				result: task.result
+			});
+		});
+	});
+
+	return ticket;
+}
+
+function radio_interface_name(st, radio) {
+	let r = radio_from_status(st, radio);
+
+	if (!r)
+		return null;
+
+	for (let it in (r.interfaces ?? []))
+		if (it.ifname)
+			return it.ifname;
+
+	return null;
+}
+
+function capabilities_async(radio, cb) {
+	call_async('network.wireless', 'status', {}, function(sc, sd, se) {
+		let st = status_from_response(sc, sd, se);
+		let ifname = st.ok ? radio_interface_name(st, radio) : null;
+
+		if (!ifname) {
+			cb(fail('radio_inactive', 'Radio 当前没有运行中的接口，无法读取驱动能力'));
+			return;
+		}
+
+		call_async('iwinfo', 'info', { device: ifname }, function(ic, info, ie) {
+			if (ic != 0 || type(info) != 'object') {
+				cb(fail('iwinfo_failed', call_error(ic, ie) ?? '无法读取 iwinfo 信息'));
+				return;
+			}
+
+			call_async('iwinfo', 'freqlist', { device: ifname }, function(fc, fl, fe) {
+				let channels = [];
+
+				if (fc == 0 && type(fl) == 'object' && type(fl.results) == 'array') {
+					for (let f in fl.results)
+						push(channels, {
+							channel: f.channel,
+							mhz: f.mhz,
+							band: f.band,
+							restricted: f.restricted === true,
+							active: f.active === true,
+							flags: f.flags ?? []
+						});
+				}
+
+				cb({
+					ok: true,
+					radio: radio,
+					ifname: ifname,
+					revision: config_revision(),
+					info: redact_secrets(info),
+					htmodes: info.htmodes ?? [],
+					hwmodes: info.hwmodes ?? [],
+					channels: channels,
+					freqlist_error: call_error(fc, fe)
+				});
+			});
+		});
+	});
+}
+
 const methods = {
 	/* 诊断：把原始输出交给真机核对，用于验证字段假设；只读 */
 	_probe: {
@@ -431,6 +971,7 @@ const methods = {
 
 					req.reply({
 						revision: config_revision(),
+						task: task_summary(),
 						status_ok: st.ok,
 						status_error: st.ok ? null : st.error,
 						iwinfo_devices: ic == 0 ? iwinfo_device_list(id) : [],
@@ -486,6 +1027,7 @@ const methods = {
 
 				req.reply({
 					revision: config_revision(),
+					task: task_summary(),
 					status_ok: st.ok,
 					status_error: st.ok ? null : st.error,
 					interfaces: list,
@@ -517,11 +1059,11 @@ const methods = {
 			let nets = read_networks(users);
 
 			if (!nets.ok) {
-				req.reply({ ok: false, error: `network config unavailable: ${nets.error}`, networks: [] });
+				req.reply({ ok: false, error: `network config unavailable: ${nets.error}`, networks: [], task: task_summary() });
 				return;
 			}
 
-			req.reply({ ok: true, networks: nets.networks });
+			req.reply({ ok: true, networks: nets.networks, task: task_summary() });
 		}
 	},
 
@@ -536,7 +1078,7 @@ const methods = {
 				let revision = config_revision();
 
 				if (!st.ok) {
-					req.reply({ ok: false, error: `wireless status unavailable: ${st.error}`, revision: revision, radios: [] });
+					req.reply({ ok: false, error: `wireless status unavailable: ${st.error}`, revision: revision, radios: [], task: task_summary() });
 					return;
 				}
 
@@ -564,12 +1106,457 @@ const methods = {
 					});
 				}
 
-				req.reply({ ok: true, revision: revision, radios: radios });
+				req.reply({ ok: true, revision: revision, radios: radios, task: task_summary() });
 			});
 
 			return ticket;
 		}
-	}
+	},
+
+	/* Radio 驱动能力查询（iwinfo info + freqlist） */
+	capabilities: {
+		args: { radio: '' },
+		call: function(req) {
+			let wl = read_wireless();
+			let name = req.args.radio;
+
+			if (type(name) != 'string' || !is_wifi_device(wl[name] ?? {})) {
+				req.reply(fail('radio_not_found', 'Radio 不存在'));
+				return;
+			}
+
+			let ticket = req.defer();
+
+			capabilities_async(name, function(res) {
+				res.revision = config_revision();
+				res.task = task_summary();
+				req.reply(res);
+			});
+
+			return ticket;
+		}
+	},
+
+	/* 修改 Radio：信道、带宽模式、启停、可选功率/国家码 */
+	set_radio: {
+		args: { name: '', base_revision: '', channel: 0, htmode: '', disabled: true, txpower: 0, country: '' },
+		call: function(req) {
+			let a = req.args;
+			let wl = read_wireless();
+			let sec = wl[a.name] ?? null;
+
+			if (type(a.name) != 'string' || !sec || !is_wifi_device(sec)) {
+				req.reply(fail('radio_not_found', 'Radio 不存在'));
+				return null;
+			}
+
+			let channel = null;
+
+			if (a.channel != null && a.channel != '') {
+				let ch = int(a.channel);
+
+				if (ch < 1 || ch > 196) {
+					req.reply(fail('invalid_channel', '信道必须在 1–196 之间'));
+					return null;
+				}
+
+				channel = ch;
+			}
+
+			let htmode = null;
+
+			if (a.htmode != null && a.htmode != '') {
+				if (!HTMODES[a.htmode]) {
+					req.reply(fail('invalid_htmode', '不支持的带宽模式'));
+					return null;
+				}
+
+				htmode = a.htmode;
+			}
+
+			let disabled = null;
+
+			if (a.disabled != null) {
+				disabled = bool_value(a.disabled, null);
+
+				if (disabled == null) {
+					req.reply(fail('invalid_disabled', 'disabled 必须为布尔值'));
+					return null;
+				}
+			}
+
+			let txpower = null;
+
+			if (a.txpower != null && a.txpower != '') {
+				let tp = int(a.txpower);
+
+				if (tp < 1 || tp > 30) {
+					req.reply(fail('invalid_txpower', '发射功率必须在 1–30 dBm 之间'));
+					return null;
+				}
+
+				txpower = tp;
+			}
+
+			let country = null;
+
+			if (a.country != null && a.country != '') {
+				if (match(a.country, /^[A-Z0-9]{2}$/) == null) {
+					req.reply(fail('invalid_country', '国家码须为两位大写字母或 00'));
+					return null;
+				}
+
+				country = a.country;
+			}
+
+			if (channel == null && htmode == null && disabled == null && txpower == null && country == null) {
+				req.reply(fail('no_fields', '没有可修改的 Radio 字段'));
+				return null;
+			}
+
+			let effDisabled = disabled != null ? disabled : (sec.disabled == '1');
+
+			return run_mutation(req, a.base_revision, function(current) {
+				return mutate_wireless(function(cursor) {
+					if (channel != null)
+						cursor.set('wireless', a.name, 'channel', `${channel}`);
+
+					if (htmode != null)
+						cursor.set('wireless', a.name, 'htmode', htmode);
+
+					if (disabled != null)
+						cursor.set('wireless', a.name, 'disabled', disabled ? '1' : '0');
+
+					if (txpower != null)
+						cursor.set('wireless', a.name, 'txpower', `${txpower}`);
+
+					if (country != null)
+						cursor.set('wireless', a.name, 'country', country);
+
+					return {
+						ok: true,
+						result: { radio: a.name, channel: channel, htmode: htmode, disabled: disabled, txpower: txpower, country: country },
+						verify: function(st) {
+							return verify_radio(st, a.name, effDisabled, channel, htmode);
+						}
+					};
+				});
+			});
+		}
+	},
+
+	/* 新建 AP Wi-Fi Interface */
+	create_interface: {
+		args: { base_revision: '', device: '', ssid: '', network: '', encryption: '', key: '', hidden: true, disabled: true },
+		call: function(req) {
+			let a = req.args;
+			let wl = read_wireless();
+
+			if (type(a.device) != 'string' || !is_wifi_device(wl[a.device] ?? {})) {
+				req.reply(fail('radio_not_found', '所属 Radio 不存在'));
+				return null;
+			}
+
+			if (!is_ssid_valid(a.ssid)) {
+				req.reply(fail('invalid_ssid', 'SSID 须为 1–32 字节，且不能包含控制字符'));
+				return null;
+			}
+
+			if (!ENCRYPTIONS[a.encryption]) {
+				req.reply(fail('invalid_encryption', '不支持的加密方式'));
+				return null;
+			}
+
+			if (a.encryption != 'none' && !is_key_valid(a.key)) {
+				req.reply(fail('invalid_key', '密码须为 8–63 位可打印 ASCII 字符'));
+				return null;
+			}
+
+			let net = network_check(a.network, current_network_users(wl));
+
+			if (!net.ok) {
+				req.reply(net);
+				return null;
+			}
+
+			let hidden = bool_value(a.hidden, false) === true;
+			let disabled = bool_value(a.disabled, false) === true;
+
+			return run_mutation(req, a.base_revision, function(current) {
+				let created = null;
+
+				return mutate_wireless(function(cursor) {
+					/* 使用命名 section，避免匿名 UCI 节编号随增删变化 */
+					let sid = null;
+
+					while (sid == null) {
+						let candidate = sprintf('wm_%d_%d', time(), ++sectionSeq);
+
+						if (cursor.get('wireless', candidate) == null)
+							sid = candidate;
+					}
+
+					if (!cursor.set('wireless', sid, 'wifi-iface'))
+						return fail('uci_add_failed', '无法创建 wifi-iface');
+
+					cursor.set('wireless', sid, 'device', a.device);
+					cursor.set('wireless', sid, 'mode', 'ap');
+					cursor.set('wireless', sid, 'ssid', a.ssid);
+					cursor.set('wireless', sid, 'network', a.network);
+					cursor.set('wireless', sid, 'hidden', hidden ? '1' : '0');
+					cursor.set('wireless', sid, 'disabled', disabled ? '1' : '0');
+
+					let er = set_encryption(cursor, sid, a.encryption, a.key, null);
+
+					if (!er.ok)
+						return er;
+
+					created = sid;
+
+					return {
+						ok: true,
+						result: { section: sid, device: a.device, ssid: a.ssid, network: a.network, encryption: a.encryption, hidden: hidden, disabled: disabled },
+						verify: function(st) {
+							return verify_interface(st, created, a.device, !disabled, a.ssid);
+						}
+					};
+				});
+			});
+		}
+	},
+
+	/* 修改已有 AP Wi-Fi Interface；key 留空表示保留原密码 */
+	update_interface: {
+		args: { section: '', base_revision: '', device: '', ssid: '', network: '', encryption: '', key: '', hidden: true, disabled: true },
+		call: function(req) {
+			let a = req.args;
+			let wl = read_wireless();
+			let sec = wl[a.section] ?? null;
+
+			if (type(a.section) != 'string' || !sec || !is_wifi_iface(sec)) {
+				req.reply(fail('interface_not_found', 'Wi-Fi Interface 不存在'));
+				return null;
+			}
+
+			if ((sec.mode ?? 'ap') != 'ap') {
+				req.reply(fail('not_ap', '当前仅支持管理 AP 接口'));
+				return null;
+			}
+
+			let device = a.device != null && a.device != '' ? a.device : (sec.device ?? '');
+
+			if (!is_wifi_device(wl[device] ?? {})) {
+				req.reply(fail('radio_not_found', '所属 Radio 不存在'));
+				return null;
+			}
+
+			let ssid = a.ssid != null ? a.ssid : (sec.ssid ?? '');
+
+			if (!is_ssid_valid(ssid)) {
+				req.reply(fail('invalid_ssid', 'SSID 须为 1–32 字节，且不能包含控制字符'));
+				return null;
+			}
+
+			let network = a.network != null && a.network != ''
+				? a.network : (network_list(sec.network)[0] ?? '');
+
+			let net = network_check(network, current_network_users(wl));
+
+			if (!net.ok) {
+				req.reply(net);
+				return null;
+			}
+
+			let encryption = a.encryption != null && a.encryption != ''
+				? a.encryption : (sec.encryption ?? 'psk2');
+
+			if (!ENCRYPTIONS[encryption]) {
+				req.reply(fail('invalid_encryption', '不支持的加密方式'));
+				return null;
+			}
+
+			if (a.key != null && a.key != '' && !is_key_valid(a.key)) {
+				req.reply(fail('invalid_key', '密码须为 8–63 位可打印 ASCII 字符'));
+				return null;
+			}
+
+			if (encryption != 'none' && (a.key == null || a.key == '') &&
+			    (sec.key == null || sec.key == '')) {
+				req.reply(fail('key_required', '该加密方式需要设置密码'));
+				return null;
+			}
+
+			let hidden = bool_value(a.hidden, sec.hidden == '1') === true;
+			let disabled = bool_value(a.disabled, sec.disabled == '1') === true;
+
+			return run_mutation(req, a.base_revision, function(current) {
+				return mutate_wireless(function(cursor) {
+					cursor.set('wireless', a.section, 'device', device);
+					cursor.set('wireless', a.section, 'ssid', ssid);
+					cursor.set('wireless', a.section, 'network', network);
+					cursor.set('wireless', a.section, 'hidden', hidden ? '1' : '0');
+					cursor.set('wireless', a.section, 'disabled', disabled ? '1' : '0');
+
+					let er = set_encryption(cursor, a.section, encryption, a.key, sec);
+
+					if (!er.ok)
+						return er;
+
+					return {
+						ok: true,
+						result: { section: a.section, device: device, ssid: ssid, network: network, encryption: encryption, hidden: hidden, disabled: disabled },
+						verify: function(st) {
+							return verify_interface(st, a.section, device, !disabled, ssid);
+						}
+					};
+				});
+			});
+		}
+	},
+
+	/* 单独启停 AP Interface */
+	set_interface_enabled: {
+		args: { section: '', base_revision: '', enabled: true },
+		call: function(req) {
+			let a = req.args;
+			let wl = read_wireless();
+			let sec = wl[a.section] ?? null;
+
+			if (type(a.section) != 'string' || !sec || !is_wifi_iface(sec)) {
+				req.reply(fail('interface_not_found', 'Wi-Fi Interface 不存在'));
+				return null;
+			}
+
+			if ((sec.mode ?? 'ap') != 'ap') {
+				req.reply(fail('not_ap', '当前仅支持管理 AP 接口'));
+				return null;
+			}
+
+			let enabled = bool_value(a.enabled, null);
+
+			if (enabled == null) {
+				req.reply(fail('invalid_enabled', 'enabled 必须为布尔值'));
+				return null;
+			}
+
+			let device = sec.device ?? '';
+			let ssid = sec.ssid ?? '';
+
+			return run_mutation(req, a.base_revision, function(current) {
+				return mutate_wireless(function(cursor) {
+					cursor.set('wireless', a.section, 'disabled', enabled ? '0' : '1');
+
+					return {
+						ok: true,
+						result: { section: a.section, enabled: enabled },
+						verify: function(st) {
+							return verify_interface(st, a.section, device, enabled, ssid);
+						}
+					};
+				});
+			});
+		}
+	},
+
+	/* 删除 AP Interface；不允许删除最后一个 wifi-iface */
+	delete_interface: {
+		args: { section: '', base_revision: '' },
+		call: function(req) {
+			let a = req.args;
+			let wl = read_wireless();
+			let sec = wl[a.section] ?? null;
+
+			if (type(a.section) != 'string' || !sec || !is_wifi_iface(sec)) {
+				req.reply(fail('interface_not_found', 'Wi-Fi Interface 不存在'));
+				return null;
+			}
+
+			let total = 0;
+
+			for (let k in wl)
+				if (is_wifi_iface(wl[k]))
+					total++;
+
+			if (total <= 1) {
+				req.reply(fail('last_interface', '不能删除最后一个 Wi-Fi Interface'));
+				return null;
+			}
+
+			return run_mutation(req, a.base_revision, function(current) {
+				return mutate_wireless(function(cursor) {
+					cursor.delete('wireless', a.section);
+
+					return {
+						ok: true,
+						result: { section: a.section, deleted: true },
+						verify: function(st) {
+							return interface_in_status(st, a.section) == null;
+						}
+					};
+				});
+			});
+		}
+	},
+
+	/* 确认当前待确认任务，保留新配置 */
+	confirm: {
+		args: { task: '' },
+		call: function(req) {
+			let task = activeTask;
+
+			if (!task || req.args.task != task.id || task.phase != 'pending_confirm') {
+				req.reply(fail('task_not_found', '待确认任务不存在或已结束'));
+				return;
+			}
+
+			if (task.timer) {
+				task.timer.cancel();
+				task.timer = null;
+			}
+
+			let rev = task.written_revision;
+			activeTask = null;
+			req.reply({ ok: true, status: 'confirmed', revision: rev });
+		}
+	},
+
+	/* 主动回滚，或报告冲突而不覆盖外部修改 */
+	rollback: {
+		args: { task: '' },
+		call: function(req) {
+			let task = activeTask;
+
+			if (!task || req.args.task != task.id || task.phase != 'pending_confirm') {
+				req.reply(fail('task_not_found', '待确认任务不存在或已结束'));
+				return null;
+			}
+
+			if (task.timer) {
+				task.timer.cancel();
+				task.timer = null;
+			}
+
+			task.phase = 'rolling_back';
+			let ticket = req.defer();
+
+			restore_original(task, function(r) {
+				if (r.ok) {
+					activeTask = null;
+					req.reply({ ok: true, status: 'rolled_back', revision: r.revision });
+				}
+				else {
+					task.phase = r.code == 'conflict' ? 'conflict' : 'recovery_failed';
+					task.error = r.error;
+					let res = fail(r.code, r.error, { revision: config_revision(), task: task_summary() });
+					res.rolled_back = false;
+					req.reply(res);
+				}
+			});
+
+			return ticket;
+		}
+	},
+
 };
 
 return { 'wifi.manager': methods };

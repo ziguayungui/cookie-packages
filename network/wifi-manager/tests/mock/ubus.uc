@@ -17,6 +17,16 @@ return {
 				else if (opts.object == 'iwinfo' && opts.method == 'devices') {
 					data = f.iwinfo_devices ?? { devices: [] };
 				}
+				else if (opts.object == 'iwinfo' && opts.method == 'info') {
+					data = (f.iwinfo_info ?? {})[opts.data?.device] ?? null;
+					if (data == null) code = 5;
+				}
+				else if (opts.object == 'iwinfo' && opts.method == 'freqlist') {
+					data = (f.iwinfo_freqlist ?? {})[opts.data?.device] ?? { results: [] };
+				}
+				else if (opts.object == 'network' && opts.method == 'reload') {
+					data = {};
+				}
 				else {
 					code = 5;
 				}

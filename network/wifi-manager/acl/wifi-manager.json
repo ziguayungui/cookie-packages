@@ -1,10 +1,10 @@
 {
 	"wifi-manager": {
-		"description": "Wi-Fi Manager — 只读无线信息",
+		"description": "Wi-Fi Manager — 无线管理",
 		"read": {
 			"ubus": {
 				"wifi.manager": [
-					"_probe",
+					"capabilities",
 					"radios",
 					"interfaces",
 					"networks",
@@ -14,16 +14,31 @@
 					"status"
 				],
 				"iwinfo": [
-					"devices"
-				],
-				"ubus": [
-					"list"
+					"devices",
+					"info",
+					"freqlist"
 				]
 			},
 			"uci": [
 				"wireless",
 				"network",
 				"firewall"
+			]
+		},
+		"write": {
+			"ubus": {
+				"wifi.manager": [
+					"set_radio",
+					"create_interface",
+					"update_interface",
+					"set_interface_enabled",
+					"delete_interface",
+					"confirm",
+					"rollback"
+				]
+			},
+			"uci": [
+				"wireless"
 			]
 		}
 	}

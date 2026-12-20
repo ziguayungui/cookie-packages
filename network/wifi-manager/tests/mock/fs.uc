@@ -1,6 +1,14 @@
-// 测试用 fs 桩：只实现 wifi.manager 用到的 stat
+// 测试用 fs 桩：stat/readfile/writefile 的内存文件
 return {
 	stat: function(path) {
-		return { size: 2048, mtime: 1765670400 };
+		let s = global.mockWirelessRaw ?? '{}';
+		return { size: length(s), mtime: 1765670400 };
+	},
+	readfile: function(path) {
+		return global.mockWirelessRaw ?? '{}';
+	},
+	writefile: function(path, data) {
+		global.mockWirelessRaw = data;
+		return length(data);
 	}
 };

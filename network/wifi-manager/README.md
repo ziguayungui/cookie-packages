@@ -1,100 +1,116 @@
 # wifi-manager
 
-Reusable Wi-Fi management packages for OpenWrt. The backend is exposed through
-rpcd/ubus as `wifi.manager`; the standalone web UI does not depend on LuCI.
-
-**Current stage: read-only.** No write API is installed, so these packages do not
-modify wireless configuration.
+Reusable Wi-Fi management packages for OpenWrt. The backend is exposed through rpcd/ubus as `wifi.manager`. The bundled standalone UI is built with Vue 3 and the MIT-licensed Admin One template; it does not depend on LuCI.
 
 ## Packages
 
 | Binary package | Contents | Dependencies |
 | --- | --- | --- |
-| `wifi-manager` | `rpcd` ucode backend, ubus object `wifi.manager` | `rpcd`, `rpcd-mod-ucode`, `rpcd-mod-iwinfo`, `ucode-mod-{ubus,uci,fs,uloop}` |
-| `wifi-manager-ui` | Static self-check page at `/wifi-manager/` and minimal read-only ACL | `wifi-manager`, `uhttpd` |
+| `wifi-manager` | rpcd ucode backend, ubus object `wifi.manager`, configuration transaction and recovery | `rpcd`, `rpcd-mod-ucode`, `rpcd-mod-iwinfo`, `ucode-mod-{ubus,uci,fs,uloop,digest}` |
+| `wifi-manager-ui` | Static Admin One based SPA at `/wifi-manager/` and ACL for the UI | `wifi-manager`, `uhttpd` |
 
-Install `wifi-manager` alone when another frontend or project owns the UI and
-permissions. Install `wifi-manager-ui` to get the bundled page and ACL.
+Install `wifi-manager` alone when another frontend owns the UI and permissions. Install `wifi-manager-ui` for the bundled management interface. A LuCI menu entry package is maintained separately in `cookie-packages-luci`.
 
 ## Source layout
 
 ```text
-backend/rpcd/ucode/wifi.manager.uc   backend methods
-web/index.html                     static page (not the final UI)
-acl/wifi-manager.json               ACL role installed by wifi-manager-ui
-scripts/verify-readonly.sh         on-device read-only verification
-tests/                             offline ucode tests and fixtures
+backend/rpcd/ucode/wifi.manager.uc   backend methods and recovery logic
+frontend/                             Vue 3 + Admin One source, package-lock and Vite config
+web/                                  production build installed as /www/wifi-manager/
+acl/wifi-manager.json                ACL role installed by wifi-manager-ui
+scripts/verify-readonly.sh           on-device read-only verification helper
+tests/                                offline ucode tests, mocks and fixtures
 ```
+
+## Standalone UI
+
+Open `http://<router>/wifi-manager/`. The UI has three views:
+
+- **概览** — radios, hardware, runtime state, interface count and connected stations;
+- **Radio 配置** — channel, channel width/modulation and enable/disable;
+- **Wi-Fi 接口** — list, create, edit, enable/disable and delete AP interfaces, including SSID, password, encryption, hidden flag and Network association.
+
+The login form uses the router's rpcd session (`root` by default). An empty password works only when the router has no root password set; set a root password before exposing the router to an untrusted network. The session token is kept in `sessionStorage`, never `localStorage`.
+
+Every configuration mutation:
+
+1. checks the submitted SHA-256 `base_revision` against `/etc/config/wireless`;
+2. validates the operation and rejects ineligible Networks;
+3. writes only the managed UCI fields and commits;
+4. calls `network reload` and verifies the real runtime state;
+5. returns `pending_confirm` with a 60 second deadline;
+6. keeps the new configuration only after confirmation. Timeout or explicit rollback restores the original file and reloads the network.
+
+While a task is pending, other mutations are rejected as busy. If an external writer changes the configuration during a transaction, restore stops with a `conflict` result instead of overwriting that change. The recovery state is in the rpcd process; a rpcd restart during an unconfirmed task does not retain the in-memory rollback timer.
 
 ## API
 
-All methods are read-only and take no arguments:
+Read-only methods:
 
 | Method | Purpose |
 | --- | --- |
-| `_probe` | Raw probe for field verification during bring-up |
-| `radios` | Radio configuration, runtime and iwinfo devices |
+| `capabilities {radio}` | iwinfo info, hardware name, HT modes and allowed channel list |
+| `radios` | Radio configuration, runtime and iwinfo device names |
 | `interfaces` | `wifi-iface` configuration, runtime and Network eligibility |
 | `networks` | Network list with `allow` / `deny` / `unknown` eligibility |
-| `status` | Radio and interface runtime summary |
+| `status` | Radio and interface runtime summary plus pending task |
+| `_probe` | Diagnostic probe; secret fields are recursively replaced with `[redacted]` |
 
-Secrets are not returned: `key_present` only reports whether a key is configured.
+Mutation and task methods:
 
-## Build (OpenWrt SDK or buildroot, 25.12+)
+| Method | Purpose |
+| --- | --- |
+| `set_radio {base_revision, name, channel?, htmode?, disabled?, txpower?, country?}` | Update Radio configuration |
+| `create_interface {base_revision, device, ssid, network, encryption, key, hidden, disabled}` | Create a named AP interface |
+| `update_interface {section, base_revision, ...}` | Update an AP interface; blank key preserves the existing password |
+| `set_interface_enabled {section, base_revision, enabled}` | Enable or disable an AP interface |
+| `delete_interface {section, base_revision}` | Delete an AP interface; the last interface cannot be deleted |
+| `confirm {task}` | Keep the applied configuration |
+| `rollback {task}` | Restore the configuration captured before the task |
 
-Select the packages (e.g. `CONFIG_PACKAGE_wifi-manager=y` and
-`CONFIG_PACKAGE_wifi-manager-ui=y`), then build:
+Network association only accepts an existing Network judged eligible. This package does not create Bridge, VLAN, DHCP or firewall rules. Password fields are never returned; interfaces expose `key_present` only.
+
+## Build
+
+The repository includes the production `web/` assets, so building the OpenWrt package does not require Node.js:
 
 ```sh
 make package/wifi-manager/compile V=s
 make package/wifi-manager-ui/compile V=s
 ```
 
-The 25.12 build produces `wifi-manager-0.1.0-r6.apk` and
-`wifi-manager-ui-0.1.0-r6.apk` as `noarch` packages.
+Rebuild the frontend from source with Node 20.19+ or 22.12+:
 
-Target images supplied by the maintainers use OpenWrt 25.12 and APK; verify the
-package output with the matching target SDK. No Node.js runtime is needed on
-the device or build host for this current static self-check page.
+```sh
+cd frontend
+npm ci
+npm run build
+cd ..
+rm -rf web && cp -a frontend/dist web
+```
+
+The 25.12 build produces `wifi-manager-0.1.0-r15.apk` and `wifi-manager-ui-0.1.0-r15.apk` as `noarch` packages.
 
 ## Offline tests
-
-The ucode interpreter must support `-L` and `-F`:
 
 ```sh
 UCODE=/path/to/ucode sh tests/run.sh
 ```
 
-Tests use stubs for `fs`, `uci`, `ubus` and `uloop`, with a dual-band dual-radio fixture. The current suite has 49 checks.
-They cover section-to-runtime mapping, Network eligibility and degraded behavior
-when `network.wireless status` is unavailable.
+The ucode interpreter must support `-L` and `-F`. Stubs cover `fs`, `uci`, `ubus`, `uloop` and `digest`. The suite currently has 57 checks for read mapping, Network eligibility, radio capabilities, input validation, probe redaction and unavailable-subsystem behavior.
 
-## On-device read-only verification
+## On-device verification
 
-```sh
-scp scripts/verify-readonly.sh root@<device>:/tmp/
-ssh root@<device> 'sh /tmp/verify-readonly.sh'
-```
+The real-device verification was run on FiberHome HG5585F CU (Airoha AN7581, aarch64 Cortex-A53), PonWrt snapshot with Linux 6.18.60 and two MediaTek MT7916AN radios. Read endpoints returned real `radio0` (2g / channel 1 / HE20) and `radio1` (5g / channel 36 / HE80) state. Through the browser UI, the following were exercised: create interface, edit with rollback, edit with confirmation, disable/enable, delete with rollback, delete with confirmation and Radio channel change/revert. Configuration was restored to the original wireless setup after testing.
 
-Output goes to `/tmp/wifi-manager-verify/`. The script is read-only and does not
-read wireless keys.
+`scripts/verify-readonly.sh` remains available for collecting raw ubus/UCI output without changing configuration. It writes to `/tmp/wifi-manager-verify/` and does not read wireless keys.
 
 ## Constraints and known limits
 
-- OpenWrt 25.12 interfaces have been reviewed at the source level only; the
-  target hardware must still provide the runtime evidence.
-- `ifname` is a runtime value. UCI `section` is the reliable association key.
-- `revision` is currently `size+mtime`; it must be replaced before a write path
-  is enabled.
-- In ucode, `for (let x in array)` iterates values, not indexes. Errors use
-  `die()` rather than `throw`.
-- rpcd ucode handlers run inside the ubus event loop. Never use synchronous
-  `ubus.call()` in a handler: it blocks the event loop. Use `req.defer()` for the
-  request ticket and `ubus.defer()` for nested calls, then finish with
-  `req.reply()`. `req.error()` takes only a numeric status code.
-- `ubus.defer()` returns `null` without calling its callback when the object is
-  unavailable. On devices without a wireless subsystem, `network.wireless` is
-  absent; the API reports `ok: false` and an error instead of fabricating state.
-- rpcd `reload` does not replace already-registered ucode plugins. The package
-  post-install/uninstall scripts restart rpcd so updates actually load.
-- The bundled page is a bring-up self-check, not the final frontend.
+- Tested API/UI surface is the standalone Web UI plus ubus. Native LuCI configuration pages are intentionally not duplicated; the separate LuCI package only provides a menu entry that opens this SPA.
+- Radio channel, bandwidth and enable/disable are editable in the UI. TX power and country are API-supported optional fields but are shown as read-only driver information in the current UI.
+- `revision` is SHA-256 of `/etc/config/wireless`. The rollback snapshot is held only in rpcd memory while a task is pending; reboot/rpcd-restart recovery is not yet implemented.
+- Interface creation uses stable named UCI sections (`wm_<time>_<n>`). UCI `section` is the association key; `ifname` is runtime-only.
+- `ubus.defer()` returns `null` without invoking its callback when an object is unavailable. The backend converts this into structured failure results.
+- rpcd `reload` does not replace an already-loaded ucode plugin; package scripts restart rpcd on install/upgrade/removal.
+- In ucode, `type(true)` is `bool` and `type(1)` is `int`; rpcd Boolean arguments may arrive as int8 and are normalized by the backend.

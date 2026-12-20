@@ -36,5 +36,23 @@
 			]
 		}
 	},
-	"iwinfo_devices": { "devices": [ "phy0-ap0", "phy1-ap0" ] }
+	"iwinfo_devices": { "devices": [ "phy0-ap0", "phy1-ap0" ] },
+	"iwinfo_info": {
+		"phy0-ap0": {
+			"phy": "phy0", "channel": 6, "txpower": 20, "country": "00",
+			"htmodes": [ "HT20", "HT40", "HE20", "HE40" ],
+			"hwmodes": [ "b", "g", "n", "ax" ],
+			"hardware": { "name": "Test Radio 2.4G" },
+			"encryption": { "enabled": true }
+		}
+	},
+	"iwinfo_freqlist": {
+		"phy0-ap0": {
+			"results": [
+				{ "band": 2, "channel": 1, "mhz": 2412, "restricted": false, "active": true, "flags": [] },
+				{ "band": 2, "channel": 6, "mhz": 2437, "restricted": false, "active": false, "flags": [] },
+				{ "band": 2, "channel": 11, "mhz": 2462, "restricted": false, "active": false, "flags": [] }
+			]
+		}
+	}
 }

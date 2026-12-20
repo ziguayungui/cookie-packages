@@ -1,42 +1,14 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Wi-Fi Manager · 后端自检</title>
-<style>
-  body { font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 24px; color: #1f2937; background: #f9fafb; }
-  h1 { font-size: 18px; margin: 0 0 4px; }
-  .sub { color: #6b7280; margin-bottom: 20px; }
-  table { border-collapse: collapse; width: 100%; background: #fff; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e5e7eb; }
-  code { background: #f3f4f6; padding: 1px 5px; border-radius: 3px; font-size: 13px; }
-  pre { background: #111827; color: #e5e7eb; padding: 12px; border-radius: 6px; overflow: auto; }
-  .note { background: #fffbeb; border: 1px solid #fde68a; padding: 10px 12px; border-radius: 6px; margin: 16px 0; }
-</style>
-</head>
-<body>
-<h1>Wi-Fi Manager 后端自检</h1>
-<div class="sub">wifi.manager 0.1.0 · 只读阶段</div>
-
-<div class="note">
-  本页是首轮的<b>自检页面</b>，不是最终界面。首轮目标是在真机上核对
-  <code>ubus</code>/<code>uci</code> 的返回结构，确认字段假设成立后再接自研前端。
-</div>
-
-<table>
-  <tr><th>方法</th><th>用途</th></tr>
-  <tr><td><code>_probe</code></td><td>原始输出探针：iwinfo devices、wireless status、UCI section 类型</td></tr>
-  <tr><td><code>radios</code></td><td>Radio 配置 + 运行状态 + iwinfo 设备列表</td></tr>
-  <tr><td><code>interfaces</code></td><td>wifi-iface 配置 + 运行时 + Network 可关联性</td></tr>
-  <tr><td><code>networks</code></td><td>现有 Network 与 allow/deny/unknown 判定</td></tr>
-  <tr><td><code>status</code></td><td>Radio/接口运行状态汇总</td></tr>
-</table>
-
-<p>在设备上验证：</p>
-<pre>ubus call wifi.manager _probe
-ubus call wifi.manager interfaces</pre>
-
-<p>批量抓取：软件包内 <code>scripts/verify-readonly.sh</code>。</p>
-</body>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="/wifi-manager/favicon.png" />
+    <title>Wi-Fi Manager</title>
+    <script type="module" crossorigin src="/wifi-manager/assets/index-B5rZ9QU3.js"></script>
+    <link rel="stylesheet" crossorigin href="/wifi-manager/assets/index-CAtpjSeS.css">
+  </head>
+  <body>
+    <div id="app"></div>
+  </body>
 </html>
