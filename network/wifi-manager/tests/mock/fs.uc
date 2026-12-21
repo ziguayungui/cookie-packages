@@ -10,5 +10,12 @@ return {
 	writefile: function(path, data) {
 		global.mockWirelessRaw = data;
 		return length(data);
+	},
+	popen: function(cmd, mode) {
+		let text = global.mockIwPhyInfo ?? 'valid interface combinations:\n * #{ AP, mesh point } <= 16, #{ managed } <= 19, total <= 19, #channels <= 1\n';
+		return {
+			read: function(how) { return text; },
+			close: function() {}
+		};
 	}
 };

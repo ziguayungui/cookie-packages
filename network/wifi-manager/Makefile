@@ -11,7 +11,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=wifi-manager
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=34
+PKG_RELEASE:=35
 
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=Wi-Fi Manager maintainers
@@ -23,7 +23,7 @@ define Package/wifi-manager
   CATEGORY:=Network
   TITLE:=Wi-Fi Manager backend API (rpcd/ubus)
   URL:=https://github.com/ziguayungui/cookie-packages
-  DEPENDS:=+rpcd +rpcd-mod-ucode +rpcd-mod-iwinfo \
+  DEPENDS:=+rpcd +rpcd-mod-ucode +rpcd-mod-iwinfo +iw \
 	+ucode-mod-ubus +ucode-mod-uci +ucode-mod-fs +ucode-mod-uloop +ucode-mod-digest
   PKGARCH:=all
 endef

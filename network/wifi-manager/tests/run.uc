@@ -131,6 +131,13 @@ ok(length(caps.value.channels) == 3, 'capabilities 返回 freqlist 信道');
 ok(length(caps.value.txpowers) == 4, 'capabilities 返回 txpowerlist');
 ok(length(caps.value.countries) == 3, 'capabilities 返回 countrylist');
 ok(caps.value.country_names.CN == 'China', 'capabilities 返回国家名称');
+ok(caps.value.max_ap_interfaces == 16, 'capabilities 返回每 Radio 最大接口数 16');
+ok(caps.value.driver_max_ap_interfaces == 16 && caps.value.max_ap_interfaces_source == 'driver', '每 Radio 上限来自 iw phy 能力');
+let savedIw = global.mockIwPhyInfo;
+global.mockIwPhyInfo = '';
+let fallbackCaps = invoke('capabilities', { radio: 'radio0' });
+ok(fallbackCaps.value.max_ap_interfaces == 16 && fallbackCaps.value.max_ap_interfaces_source == 'fallback', 'iw 查询失败时回退 16 个上限');
+global.mockIwPhyInfo = savedIw;
 ok(caps.value.band == '2g', 'capabilities 返回 band');
 let axMode = find(caps.value.modes, m => m.id == 'ax');
 ok(axMode != null && axMode.label == '11g/n/ax' && length(axMode.widths) == 2, 'capabilities 返回 11g/n/ax 模式与宽度');
@@ -198,7 +205,7 @@ for (let i = 0; i < 32; i++)
 	manyInterfaces['extra' + i] = { '.type': 'wifi-iface', '.name': 'extra' + i, 'device': 'radio0', 'mode': 'ap', 'ssid': 'x' + i, 'network': 'lan', 'encryption': 'none' };
 global.fixtures.wireless = manyInterfaces;
 let overLimit = invoke('create_interface', { base_revision: 'x', device: 'radio0', ssid: 'OverLimit', network: 'lan', encryption: 'none', key: '', hidden: false, disabled: false });
-ok(overLimit.value.code == 'interface_limit', '拒绝超过 32 个 Wi-Fi Interface 配置上限');
+ok(overLimit.value.code == 'interface_limit', '拒绝超过每 Radio 16 个 Wi-Fi Interface 配置上限');
 global.fixtures.wireless = oldWireless;
 
 

@@ -46,6 +46,7 @@ The API now models the GL.iNet-style Radio fields explicitly instead of asking t
 - `band`, `ifname`, `info` (redacted iwinfo data), `htmodes`, `hwmodes`;
 - `modes`: `[{ "id": "ax", "label": "11g/n/ax", "widths": [20, 40] }, ...]` derived from the Radio's actual `info.htmodes`;
 - `channels`: actual frequencies with `restricted`, `active`, `flags`, plus `dfs` classification;
+- `max_ap_interfaces` (per-Radio configured interface cap), `driver_max_ap_interfaces` (raw wiphy value), `max_ap_interfaces_source` (`driver` or `fallback`);
 - `txpowers` and `countries` accepted by the driver, plus `country_names` (code → name from iwinfo);
 - `freqlist_error`, `txpowerlist_error`, `countrylist_error` if a driver query fails.
 
@@ -99,7 +100,9 @@ Writes and task lifecycle:
 | `confirm {task}` | Keep applied configuration |
 | `rollback {task}` | Restore the snapshot captured before the task |
 
-Interface limits and validation: stable named sections (`wm_<time>_<n>`), 32-interface configuration cap, SSID 1–32 UTF-8 bytes without control characters, password 8–63 printable ASCII for encrypted modes, five encryption modes (`none`, `psk2`, `psk-mixed`, `sae-mixed`, `sae`), only existing eligible Networks, no enabling an interface on an administratively disabled Radio. Deleting the last configured interface is rejected.
+Interface limits and validation: stable named sections (`wm_<time>_<n>`), **per-Radio cap of 16 configured WiFi interfaces** (including disabled interfaces), SSID 1–32 UTF-8 bytes without control characters, password 8–63 printable ASCII for encrypted modes, five encryption modes (`none`, `psk2`, `psk-mixed`, `sae-mixed`, `sae`), only existing eligible Networks, no enabling an interface on an administratively disabled Radio. Deleting the last configured interface is rejected. Changing an interface's Radio via `update_interface` also respects the destination Radio's limit.
+
+The per-Radio cap is obtained from the wiphy interface combinations: the target `iw phy phyN info` reports `#{ AP, mesh point } <= 16`, `#{ managed } <= 19`, `total <= 19`, so API returns `max_ap_interfaces=16` with `max_ap_interfaces_source='driver'` for both radios. The backend parses this through `/usr/sbin/iw phy <phy> info` (package now depends on `iw`); if the query fails it falls back to the product cap 16. The effective cap is `min(wiphy AP/mesh limit, 16)`, cached per Radio when `capabilities` is requested; if a driver reports a lower cap and capabilities has been queried, creation/migration uses that lower value. 16 includes all configured AP interfaces on the Radio whether enabled or disabled.
 
 Network association only accepts an existing Network judged eligible. This package does not create Bridge, VLAN, DHCP or firewall rules. Password fields are never returned; interfaces expose `key_present` only.
 
@@ -126,7 +129,7 @@ The repository contains no frontend assets and does not need Node.js:
 make package/wifi-manager/compile V=s
 ```
 
-Produces `wifi-manager-0.1.0-r34.apk` as a `noarch` package. The LuCI frontend is built in `cookie-packages-luci`.
+Produces `wifi-manager-0.1.0-r35.apk` as a `noarch` package. The LuCI frontend is built in `cookie-packages-luci`.
 
 ## Offline tests
 
@@ -134,7 +137,7 @@ Produces `wifi-manager-0.1.0-r34.apk` as a `noarch` package. The LuCI frontend i
 UCODE=/path/to/ucode sh tests/run.sh
 ```
 
-The ucode interpreter must support `-L` and `-F`. Current suite: 86 passing checks covering read mapping, Network eligibility, Radio capabilities/mode widths, input validation, interface limits, scan normalization, redaction and degraded ubus behavior. `tests/fixtures/filogic-7981.json` is a generic dual-radio fixture; the target Airoha/MT7916AN validation used real device data.
+The ucode interpreter must support `-L` and `-F`. Current suite: 89 passing checks covering read mapping, Network eligibility, Radio capabilities/mode widths, input validation, per-Radio interface limits, scan normalization, redaction and degraded ubus behavior. `tests/fixtures/filogic-7981.json` is a generic dual-radio fixture; the target Airoha/MT7916AN validation used real device data.
 
 ## On-device verification
 
@@ -148,6 +151,12 @@ Verified during the parameter update:
 - `channel=0`/auto applied on both Radio0 and Radio1; the driver selected channel 8 on 2.4 GHz and channel 48 on 5 GHz, while configured value remained `auto`;
 - invalid mode (`g`), invalid width (`30`), `legacy` width 40, unsupported per-radio width, conflicting `htmode` + `mode/width`, and missing pair fields returned structured errors; tests added.
 - `mode=ax, width=160` on channel 36 produced active `HE160`; as with GL.iNet guidance, 160 MHz can occupy DFS spectrum even when a non-DFS primary channel is chosen.
+
+Per-Radio SSID limit verification on the target (2026-12-21):
+
+- Both MT7916AN wiphys report `#{ AP, mesh point } <= 16`, `total <= 19`, `#channels <= 1`; `capabilities` returned `max_ap_interfaces=16`, `driver_max_ap_interfaces=16`, `max_ap_interfaces_source=driver` for radio0 and radio1.
+- Created 15 additional disabled temporary interfaces on radio0 through the real API (1 existing + 15 = 16 each confirmed). The 17th create and moving `default_radio1` to the full radio0 both returned `interface_limit` mentioning the 16 cap. Then temporarily filled radio1 to 16.
+- LuCI showed `SSID / 接口数量 16 / 16` on radio0, the New Wi-Fi Interface dialog disabled the full radio0 option (`16/16（已满）`) and defaulted to radio1 (`1/16`). When both radios were at 16, the New button was disabled. Tests then restored the original config.
 
 Advanced-feature verification on the same target:
 
@@ -167,5 +176,5 @@ Earlier device verification covered interface CRUD/rollback/confirmation, timeou
 - No randomized BSSID, per-band guest/IoT provisioning, VLAN/DHCP/firewall orchestration or QR code yet.
 - 6 GHz / EHT (Wi-Fi 7) is not modeled; current mode labels cover 2.4/5 GHz up to HE.
 - Broadcast changes call global `network reload`, which can briefly disconnect wireless clients; the UI confirmation step protects accidental loss but 60 seconds may be short when reconnecting over Wi-Fi.
-- No independent client-association/internet test; no 32-BSS hardware stress test.
+- No independent client-association/internet test; no simultaneous 16-BSS-per-Radio throughput/airtime stress test. The 16 cap is enforced in configuration and comes from the wiphy interface-combination declaration.
 - Backend is one `wifi.manager.uc` file (~2000 lines); split into modules and add persistent transaction tests as the next engineering step.

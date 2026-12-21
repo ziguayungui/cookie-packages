@@ -35,6 +35,8 @@ const HTMODES = {
 };
 const WIRELESS_MODES = { ax: true, ac: true, n: true, legacy: true };
 const WIDTH_VALUES = [ 20, 40, 80, 160 ];
+const MAX_AP_PER_RADIO = 16;
+let radioApLimits = {};
 
 function mode_htmode(mode, width) {
 	if (mode == 'legacy')
@@ -120,6 +122,75 @@ function scan_result_width(item) {
 		return 40;
 
 	return 20;
+}
+
+function parse_ap_interface_limit(text) {
+	/*
+	 * iw phy info: "valid interface combinations: * #{ AP, mesh point } <= 16,
+	 * #{ managed } <= 19, total <= 19, ..."  The AP/mesh category is the
+	 * limiting group for AP interfaces; total is a secondary bound.
+	 */
+	let best = null;
+	let parts = split(text ?? '', '*');
+
+	for (let part in parts) {
+		let ap = match(part, /#\{[^}]*AP[^}]*\}\s*<=\s*([0-9]+)/);
+
+		if (ap == null)
+			continue;
+
+		let limit = int(ap[1]);
+		let total = match(part, /total\s*<=\s*([0-9]+)/);
+
+		if (total != null && int(total[1]) < limit)
+			limit = int(total[1]);
+
+		if (limit > 0 && (best == null || limit > best))
+			best = limit;
+	}
+
+	return best;
+}
+
+function read_ap_interface_limit(phy) {
+	if (type(phy) != 'string' || match(phy, /^[A-Za-z0-9_.-]+$/) == null)
+		return null;
+
+	let fd = null;
+
+	try {
+		fd = fs.popen('/usr/sbin/iw phy ' + phy + ' info 2>/dev/null', 'r');
+
+		if (fd) {
+			let text = fd.read('all');
+			fd.close();
+			return parse_ap_interface_limit(text);
+		}
+	}
+	catch (e) {
+		try { if (fd) fd.close(); } catch (ignore) {}
+	}
+
+	return null;
+}
+
+function ap_interface_limit(radio) {
+	let limit = radioApLimits[radio] ?? MAX_AP_PER_RADIO;
+	return limit < MAX_AP_PER_RADIO ? limit : MAX_AP_PER_RADIO;
+}
+
+function ap_interface_count(wl, device) {
+	let count = 0;
+
+	/* Keep this helper independent of is_wifi_iface(), which is declared later. */
+	for (let k in wl) {
+		let sec = wl[k];
+
+		if (type(sec) == 'object' && sec['.type'] == 'wifi-iface' && sec.device == device)
+			count++;
+	}
+
+	return count;
 }
 
 function caps_has_mode(caps, id) {
@@ -1110,6 +1181,7 @@ function find_cap_channel(channels, channel) {
 function capabilities_async(radio, cb) {
 	let wl = read_wireless();
 	let band = wl[radio]?.band ?? null;
+	let detectedApLimit = null;
 	call_async('network.wireless', 'status', {}, function(sc, sd, se) {
 		let st = status_from_response(sc, sd, se);
 		let ifname = st.ok ? radio_interface_name(st, radio) : null;
@@ -1124,6 +1196,11 @@ function capabilities_async(radio, cb) {
 				cb(fail('iwinfo_failed', call_error(ic, ie) ?? '无法读取 iwinfo 信息'));
 				return;
 			}
+
+			detectedApLimit = read_ap_interface_limit(info.phy);
+
+			if (detectedApLimit != null)
+				radioApLimits[radio] = detectedApLimit < MAX_AP_PER_RADIO ? detectedApLimit : MAX_AP_PER_RADIO;
 
 			call_async('iwinfo', 'freqlist', { device: ifname }, function(fc, fl, fe) {
 				let channels = [];
@@ -1180,6 +1257,9 @@ function capabilities_async(radio, cb) {
 							txpowers: txpowers,
 							countries: countries,
 							country_names: country_names,
+							max_ap_interfaces: detectedApLimit != null ? (detectedApLimit < MAX_AP_PER_RADIO ? detectedApLimit : MAX_AP_PER_RADIO) : MAX_AP_PER_RADIO,
+							driver_max_ap_interfaces: detectedApLimit,
+							max_ap_interfaces_source: detectedApLimit != null ? 'driver' : 'fallback',
 							freqlist_error: call_error(fc, fe),
 							txpowerlist_error: call_error(tc, te),
 							countrylist_error: call_error(cc, ce)
@@ -1876,13 +1956,11 @@ const methods = {
 				return null;
 			}
 
-			let ap_count = 0;
-			for (let k in wl)
-				if (is_wifi_iface(wl[k]))
-					ap_count++;
+			let apLimit = ap_interface_limit(a.device);
+			let ap_count = ap_interface_count(wl, a.device);
 
-			if (ap_count >= 32) {
-				req.reply(fail('interface_limit', 'Wi-Fi Interface 数量已达到 32 个配置上限'));
+			if (ap_count >= apLimit) {
+				req.reply(fail('interface_limit', `Radio ${a.device} 最多配置 ${apLimit} 个 Wi-Fi Interface`));
 				return null;
 			}
 
@@ -1951,6 +2029,11 @@ const methods = {
 
 			if (!is_wifi_device(wl[device] ?? {})) {
 				req.reply(fail('radio_not_found', '所属 Radio 不存在'));
+				return null;
+			}
+
+			if (device != (sec.device ?? '') && ap_interface_count(wl, device) >= ap_interface_limit(device)) {
+				req.reply(fail('interface_limit', `Radio ${device} 最多配置 ${ap_interface_limit(device)} 个 Wi-Fi Interface`));
 				return null;
 			}
 
