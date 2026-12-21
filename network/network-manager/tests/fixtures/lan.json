@@ -9,7 +9,8 @@
   "dhcp": {
     "dnsmasq": { ".type": "dnsmasq", ".name": "dnsmasq", "domain": "lan" },
     "lan": { ".type": "dhcp", ".name": "lan", "interface": "lan", "ra": "server", "dhcpv4": "server" },
-    "wan": { ".type": "dhcp", ".name": "wan", "interface": "wan", "ignore": "1" }
+    "wan": { ".type": "dhcp", ".name": "wan", "interface": "wan", "ignore": "1" },
+    "reserved_printer": { ".type": "host", ".name": "reserved_printer", "name": "printer", "mac": "aa:bb:cc:dd:ee:ff", "ip": "192.168.105.50" }
   },
   "firewall": {
     "zlan": { ".type": "zone", ".name": "zlan", "name": "lan", "network": "lan", "input": "ACCEPT", "forward": "ACCEPT" },

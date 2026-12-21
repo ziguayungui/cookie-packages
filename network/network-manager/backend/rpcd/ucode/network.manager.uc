@@ -489,6 +489,176 @@ function build_lan_view(cfg, dhcp_cfg, rt, usage, bridge) {
 	};
 }
 
+function dns_array_equal(a, b) {
+	if (length(a ?? []) != length(b ?? []))
+		return false;
+
+	let i = 0;
+
+	for (let item in (a ?? [])) {
+		if (item != (b ?? [])[i])
+			return false;
+		i++;
+	}
+
+	return true;
+}
+
+function parse_dns_input(value) {
+	let list = [];
+	let tokens = split(trim(`${value ?? ''}`), ' ');
+
+	for (let token in tokens) {
+		for (let part in split(token, ',')) {
+			let p = trim(part);
+
+			if (p == '')
+				continue;
+
+			let ip = ipv4_to_int(p);
+
+			if (ip == null)
+				return fail('invalid_dns', `DNS 地址不是合法 IPv4：${p}`);
+
+			let first = (ip >> 24) & 0xFF;
+
+			if (first == 0 || first == 127 || first >= 224)
+				return fail('invalid_dns', `DNS 地址不可用：${p}`);
+
+			push(list, p);
+		}
+	}
+
+	return { ok: true, list: list };
+}
+
+function dhcp_dns_list(sec) {
+	let out = [];
+
+	for (let opt in as_array(sec?.dhcp_option)) {
+		if (type(opt) != 'string' || substr(opt, 0, 2) != '6,')
+			continue;
+
+		let parts = split(opt, ',');
+
+		for (let i = 1; i < length(parts); i++) {
+			let p = trim(parts[i]);
+
+			if (p != '')
+				push(out, p);
+		}
+	}
+
+	return out;
+}
+
+function dhcp_compile_options(sec, dnsList) {
+	let out = [];
+
+	for (let opt in as_array(sec?.dhcp_option))
+		if (type(opt) == 'string' && substr(opt, 0, 2) != '6,')
+			push(out, opt);
+
+	if (length(dnsList) > 0) {
+		let opt = '6';
+
+		for (let d in dnsList)
+			opt += ',' + d;
+
+		push(out, opt);
+	}
+
+	return out;
+}
+
+function find_mac(list, mac) {
+	for (let item in list)
+		if (item == mac)
+			return true;
+
+	return false;
+}
+
+function parse_mac_list(value) {
+	let list = [];
+	let tokens = split(trim(`${value ?? ''}`), ' ');
+
+	for (let token in tokens) {
+		for (let part in split(token, ',')) {
+			let p = trim(part);
+
+			if (p == '')
+				continue;
+
+			if (match(p, /^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$/) == null)
+				return fail('invalid_mac', `MAC 地址格式无效：${p}`);
+
+			let mac = lc(replace(p, '-', ':'));
+
+			if (mac == '00:00:00:00:00:00' || mac == 'ff:ff:ff:ff:ff:ff' || index('13579bdf', substr(mac, 1, 1)) >= 0)
+				return fail('invalid_mac', `不能使用组播、全零或广播 MAC：${p}`);
+
+			if (find_mac(list, mac))
+				return fail('invalid_mac', `MAC 地址重复：${p}`);
+
+			push(list, mac);
+		}
+	}
+
+	if (length(list) == 0)
+		return fail('invalid_mac', '至少填写一个 MAC 地址');
+
+	return { ok: true, list: list };
+}
+
+function dhcp_host_list(dhcpCfg) {
+	let out = [];
+
+	for (let k in dhcpCfg) {
+		let sec = dhcpCfg[k];
+
+		if (sec['.type'] == 'host')
+			push(out, {
+				section: k,
+				name: sec.name ?? '',
+				macs: as_array(sec.mac),
+				ip: sec.ip ?? ''
+			});
+	}
+
+	return out;
+}
+
+function read_dhcp_leases() {
+	let raw = read_text('/tmp/dhcp.leases');
+
+	if (raw == null)
+		return [];
+
+	let out = [];
+
+	for (let line in split(raw, '\n')) {
+		let t = trim(line);
+
+		if (t == '')
+			continue;
+
+		let parts = split(t, ' ');
+
+		if (length(parts) < 4)
+			continue;
+
+		push(out, {
+			expires: int(parts[0]),
+			mac: parts[1],
+			ip: parts[2],
+			hostname: parts[3] == '*' ? '' : parts[3]
+		});
+	}
+
+	return out;
+}
+
 function build_overview() {
 	let netCfg = read_config('network');
 	let dhcpCfg = read_config('dhcp');
@@ -507,6 +677,7 @@ function build_overview() {
 	if (lan) {
 		lan.zone = zones[LAN] ?? null;
 		lan.runtime_ipv4 = [];
+		lan.dhcp.dns = dhcp_dns_list(dhcpCfg[LAN] ?? null);
 
 		for (let a in (runtimeMap[LAN]?.['ipv4-address'] ?? []))
 			push(lan.runtime_ipv4, `${a.address}/${a.mask}`);
@@ -610,6 +781,8 @@ function build_overview() {
 		networks: local,
 		wan: wan,
 		ports: ports,
+		reservations: dhcp_host_list(dhcpCfg),
+		leases: read_dhcp_leases(),
 		task: pending_summary()
 	};
 }
@@ -742,6 +915,16 @@ function apply_lan_uci(plan) {
 	c.set('dhcp', LAN, 'limit', plan.dhcp_limit);
 	c.set('dhcp', LAN, 'leasetime', plan.leasetime);
 
+	if (plan.dhcp_enabled)
+		c.delete('dhcp', LAN, 'ignore');
+	else
+		c.set('dhcp', LAN, 'ignore', '1');
+
+	c.delete('dhcp', LAN, 'dhcp_option');
+
+	for (let opt in plan.dhcp_options)
+		c.list_append('dhcp', LAN, 'dhcp_option', opt);
+
 	if (!c.commit('dhcp'))
 		die('提交 dhcp 配置失败');
 }
@@ -793,49 +976,6 @@ function restore_own_files(beforeNetwork, beforeDhcp) {
 function start_wait_script(id) {
 	/* Detach from rpcd: setsid + all descriptors redirected. */
 	run_cmd(`setsid ${TXN_WAIT} ${shell_quote(id)} </dev/null >/dev/null 2>&1 &`);
-}
-
-function dns_array_equal(a, b) {
-	if (length(a ?? []) != length(b ?? []))
-		return false;
-
-	let i = 0;
-
-	for (let item in (a ?? [])) {
-		if (item != (b ?? [])[i])
-			return false;
-		i++;
-	}
-
-	return true;
-}
-
-function parse_dns_input(value) {
-	let list = [];
-	let tokens = split(trim(`${value ?? ''}`), ' ');
-
-	for (let token in tokens) {
-		for (let part in split(token, ',')) {
-			let p = trim(part);
-
-			if (p == '')
-				continue;
-
-			let ip = ipv4_to_int(p);
-
-			if (ip == null)
-				return fail('invalid_dns', `DNS 地址不是合法 IPv4：${p}`);
-
-			let first = (ip >> 24) & 0xFF;
-
-			if (first == 0 || first == 127 || first >= 224)
-				return fail('invalid_dns', `DNS 地址不可用：${p}`);
-
-			push(list, p);
-		}
-	}
-
-	return { ok: true, list: list };
 }
 
 function validate_wan_change(netCfg, a, rtMap, zones) {
@@ -1031,6 +1171,161 @@ function verify_wan_runtime(name, proto) {
 
 // ---- ubus methods -------------------------------------------------------
 
+/* Validate a DHCP host reservation against the current LAN subnet and
+	 * existing host sections. section == '' means create a new named host. */
+function validate_reservation_change(a, netCfg, dhcpCfg, section) {
+		let lan = netCfg[LAN];
+		let sub = lan ? cidr_of_lan(lan, lan.netmask) : null;
+
+		if (sub == null)
+			return fail('unsupported', '无法解析当前 LAN 子网，不能管理地址预留');
+
+		let name = trim(`${a.name ?? ''}`);
+
+		if (length(name) > 63)
+			return fail('invalid_reservation_name', '名称不能超过 63 字节');
+
+		for (let i = 0; i < length(name); i++) {
+			let c = ord(name, i);
+
+			if (c < 32 || c == 127 || c == 32)
+				return fail('invalid_reservation_name', '名称不能包含空格或控制字符');
+		}
+
+		let macs = parse_mac_list(a.mac ?? '');
+
+		if (!macs.ok)
+			return macs;
+
+		let ip = ipv4_to_int(a.ip ?? '');
+
+		if (ip == null)
+			return fail('invalid_reserved_ip', '预留地址必须是合法 IPv4 地址');
+
+		if ((ip & sub.mask) != sub.network)
+			return fail('invalid_reserved_ip', '预留地址必须位于当前 LAN 子网内');
+
+		if (ip == sub.network || ip == sub.broadcast || ip == sub.address)
+			return fail('invalid_reserved_ip', '预留地址不能是网络、广播或路由器地址');
+
+		for (let k in dhcpCfg) {
+			let h = dhcpCfg[k];
+
+			if (h['.type'] != 'host' || k == section)
+				continue;
+
+			for (let m in macs.list)
+				if (find_mac(as_array(h.mac), m))
+					return fail('duplicate_reservation', `MAC ${m} 已有地址预留`, { section: k });
+
+			if (h.ip != null && h.ip != '' && ipv4_to_int(h.ip) == ip)
+				return fail('duplicate_reserved_ip', `IP ${a.ip} 已被其他地址预留使用`, { section: k });
+		}
+
+		let current = null;
+
+		if (section != '' && dhcpCfg[section]?.['.type'] != 'host')
+			return fail('reservation_not_found', '地址预留不存在');
+
+		if (section != '' && dhcpCfg[section]?.['.type'] == 'host')
+			current = dhcpCfg[section];
+
+		let noChange = current != null && (current.name ?? '') == name
+			&& (current.ip ?? '') == int_to_ipv4(ip) && dns_array_equal(as_array(current.mac), macs.list);
+
+		return {
+			ok: true,
+			section: section,
+			name: name,
+			macs: macs.list,
+			ip: int_to_ipv4(ip),
+			no_change: noChange
+		};
+}
+
+function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, applyFn, verifyFn) {
+		let timeout = timeout_from_arg(req.args.timeout);
+		let id = sprintf('%d', time());
+		let tmpDir = STATE_DIR + '/.pending.new';
+		let deadline = time() + timeout;
+
+		try {
+			run_cmd('rm -rf ' + shell_quote(tmpDir) + ' && mkdir -p ' + shell_quote(tmpDir) + ' && chmod 700 ' + shell_quote(STATE_DIR) + ' ' + shell_quote(tmpDir));
+			fs.writefile(tmpDir + '/before.network', rawNetwork);
+			fs.writefile(tmpDir + '/before.dhcp', rawDhcp);
+			fs.writefile(tmpDir + '/id', id);
+
+			applyFn();
+
+			let finalNetwork = read_text(NETWORK_FILE);
+			let finalDhcp = read_text(DHCP_FILE);
+
+			if (finalNetwork == null || finalDhcp == null)
+				die('无法保存修改后的最终快照');
+
+			fs.writefile(tmpDir + '/final.network', finalNetwork);
+			fs.writefile(tmpDir + '/final.dhcp', finalDhcp);
+			fs.writefile(tmpDir + '/state', 'pending');
+			fs.writefile(tmpDir + '/deadline', sprintf('%d', deadline));
+			fs.writefile(tmpDir + '/timeout', sprintf('%d', timeout));
+			fs.writefile(tmpDir + '/kind', kind);
+			fs.writefile(tmpDir + '/target', target);
+			fs.writefile(tmpDir + '/needs_final', '0');
+
+			if (exists(PENDING_DIR))
+				die('已有的待确认事务目录未清理');
+
+			if (!fs.rename(tmpDir, PENDING_DIR))
+				die('无法保存待确认事务');
+
+			start_wait_script(id);
+			reload_network_and_dhcp();
+
+			let up = run_cmd('pidof dnsmasq >/dev/null 2>&1 && echo nm_dnsmasq_up');
+
+			if (index(up, 'nm_dnsmasq_up') < 0 || !verifyFn()) {
+				let rb = run_txn_helper('rollback', id);
+				req.reply(fail('apply_failed', 'DHCP 运行状态验证失败，已回滚到修改前配置', {
+					rolled_back: index(rb, 'OK') >= 0,
+					revision: config_revision()
+				}));
+				return null;
+			}
+
+			let still = pending_summary();
+
+			if (still == null || still.id != id || still.phase != 'pending_confirm') {
+				req.reply(fail('apply_failed', '试用期在验证期间已结束，配置已自动回滚',
+					{ rolled_back: true, revision: config_revision() }));
+				return null;
+			}
+
+			req.reply({
+				ok: true,
+				status: 'pending_confirm',
+				task: id,
+				kind: kind,
+				target: target,
+				timeout: timeout,
+				deadline: deadline,
+				needs_final: false,
+				revision: config_revision()
+			});
+		}
+		catch (e) {
+			run_cmd('rm -rf ' + shell_quote(tmpDir));
+			restore_own_files(rawNetwork, rawDhcp);
+
+			if (exists(PENDING_DIR))
+				run_cmd('rm -rf ' + shell_quote(PENDING_DIR));
+
+			req.reply(fail('apply_failed', `应用 DHCP 地址预留失败并已恢复：${e}`,
+				{ rolled_back: true, revision: config_revision() }));
+		}
+
+		return null;
+}
+
 const methods = {
 	/* Cheap status / pending confirmation summary (for page banner polling). */
 	status: {
@@ -1069,6 +1364,9 @@ const methods = {
 			dhcp_start: '',
 			dhcp_end: '',
 			leasetime: '',
+			dhcp_enabled: '',
+			dns: '',
+			dns_changed: false,
 			timeout: 0
 		},
 		call: function(req) {
@@ -1100,9 +1398,43 @@ const methods = {
 			let current = plan.current;
 			let wanted = plan.address;
 			let currentDhcp = dhcp_effective(dhcpCfg[LAN] ?? null);
+			let oldDhcpSec = dhcpCfg[LAN] ?? null;
+			let curEnabled = oldDhcpSec?.ignore != '1';
+			let newEnabled = curEnabled;
+
+			if (a.dhcp_enabled != null && a.dhcp_enabled != '') {
+				if (a.dhcp_enabled == '1' || a.dhcp_enabled == 'true' || a.dhcp_enabled === true)
+					newEnabled = true;
+				else if (a.dhcp_enabled == '0' || a.dhcp_enabled == 'false' || a.dhcp_enabled === false)
+					newEnabled = false;
+				else {
+					req.reply(fail('invalid_dhcp_enabled', 'DHCPv4 开关必须是 1 或 0'));
+					return null;
+				}
+			}
+
+			let dnsChanged = a.dns_changed === true || a.dns_changed == 1 || a.dns_changed == '1';
+			let curDns = dhcp_dns_list(oldDhcpSec);
+			let newDns = curDns;
+
+			if (dnsChanged) {
+				let dres = parse_dns_input(a.dns ?? '');
+
+				if (!dres.ok) {
+					req.reply(dres);
+					return null;
+				}
+
+				newDns = dres.list;
+			}
+
+			plan.dhcp_enabled = newEnabled;
+			plan.dhcp_dns = newDns;
+			plan.dhcp_options = dhcp_compile_options(oldDhcpSec, newDns);
 
 			if (current.cidr == plan.ipaddr && currentDhcp.start == plan.dhcp_start_offset
-				&& currentDhcp.limit == plan.dhcp_limit && currentDhcp.leasetime == plan.leasetime) {
+				&& currentDhcp.limit == plan.dhcp_limit && currentDhcp.leasetime == plan.leasetime
+				&& curEnabled == newEnabled && dns_array_equal(curDns, newDns)) {
 				req.reply(fail('no_change', '配置没有变化'));
 				return null;
 			}
@@ -1353,6 +1685,155 @@ const methods = {
 			}
 
 			return null;
+		}
+	},
+
+	save_reservation: {
+		args: { section: '', base_revision: '', name: '', mac: '', ip: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary();
+
+			if (task != null) {
+				req.reply(fail('busy', '已有网络配置任务正在执行', { task: task }));
+				return null;
+			}
+
+			let rev = config_revision();
+
+			if (a.base_revision != rev) {
+				req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev }));
+				return null;
+			}
+
+			let netCfg = read_config('network');
+			let dhcpCfg = read_config('dhcp');
+			let section = a.section ?? '';
+			let plan = validate_reservation_change(a, netCfg, dhcpCfg, section);
+
+			if (!plan.ok) {
+				req.reply(plan);
+				return null;
+			}
+
+			if (plan.no_change) {
+				req.reply(fail('no_change', '地址预留没有变化'));
+				return null;
+			}
+
+			let rawNetwork = read_text(NETWORK_FILE);
+			let rawDhcp = read_text(DHCP_FILE);
+
+			if (rawNetwork == null || rawDhcp == null) {
+				req.reply(fail('config_unreadable', '无法读取 network/dhcp 配置'));
+				return null;
+			}
+
+			let sid = section != '' ? section : null;
+
+			if (sid == null) {
+				let cursor = uci.cursor();
+				let seq = 0;
+
+				while (sid == null) {
+					let candidate = sprintf('nmhost_%d_%d', time(), ++seq);
+
+					if (cursor.get('dhcp', candidate) == null)
+						sid = candidate;
+				}
+			}
+
+			let finalSection = sid;
+
+			let applyFn = function() {
+				let c = uci.cursor();
+
+				if (!c.load('dhcp'))
+					die('无法读取 dhcp 配置');
+
+				if (!c.set('dhcp', finalSection, 'host'))
+					die('无法创建地址预留');
+
+				c.set('dhcp', finalSection, 'ip', plan.ip);
+				c.delete('dhcp', finalSection, 'mac');
+
+				for (let m in plan.macs)
+					c.list_append('dhcp', finalSection, 'mac', m);
+
+				if (plan.name != '')
+					c.set('dhcp', finalSection, 'name', plan.name);
+				else
+					c.delete('dhcp', finalSection, 'name');
+
+				if (!c.commit('dhcp'))
+					die('提交 dhcp 配置失败');
+			};
+
+			let verifyFn = function() {
+				let got = read_config('dhcp')[finalSection];
+
+				return got != null && got['.type'] == 'host' && got.ip == plan.ip
+					&& dns_array_equal(as_array(got.mac), plan.macs) && (got.name ?? '') == plan.name;
+			};
+
+			return commit_dhcp_transaction(req, 'reservation', plan.ip, rawNetwork, rawDhcp, applyFn, verifyFn);
+		}
+	},
+
+	delete_reservation: {
+		args: { section: '', base_revision: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary();
+
+			if (task != null) {
+				req.reply(fail('busy', '已有网络配置任务正在执行', { task: task }));
+				return null;
+			}
+
+			let rev = config_revision();
+
+			if (a.base_revision != rev) {
+				req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev }));
+				return null;
+			}
+
+			let dhcpCfg = read_config('dhcp');
+			let sec = dhcpCfg[a.section ?? ''];
+
+			if (!sec || sec['.type'] != 'host') {
+				req.reply(fail('reservation_not_found', '地址预留不存在'));
+				return null;
+			}
+
+			let rawNetwork = read_text(NETWORK_FILE);
+			let rawDhcp = read_text(DHCP_FILE);
+
+			if (rawNetwork == null || rawDhcp == null) {
+				req.reply(fail('config_unreadable', '无法读取 network/dhcp 配置'));
+				return null;
+			}
+
+			let sid = a.section;
+			let label = sec.ip ?? sid;
+
+			let applyFn = function() {
+				let c = uci.cursor();
+
+				if (!c.load('dhcp'))
+					die('无法读取 dhcp 配置');
+
+				c.delete('dhcp', sid);
+
+				if (!c.commit('dhcp'))
+					die('提交 dhcp 配置失败');
+			};
+
+			let verifyFn = function() {
+				return read_config('dhcp')[sid] == null;
+			};
+
+			return commit_dhcp_transaction(req, 'reservation', label, rawNetwork, rawDhcp, applyFn, verifyFn);
 		}
 	},
 

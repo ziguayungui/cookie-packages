@@ -160,5 +160,38 @@ ok(w.ok == false && w.code == 'apply_failed', '离线桩中有效静态 WAN 变�
 w = updateWan({ proto: 'pppoe', username: 'user@isp', password: 'secret' });
 ok(w.ok == false && w.code == 'apply_failed', '离线桩中有效 PPPoE 变更进入写路径后安全失败');
 
+printf('\n[DHCP options and reservations]\n');
+ok(length(o.reservations) == 1 && o.reservations[0].section == 'reserved_printer' && o.reservations[0].macs[0] == 'aa:bb:cc:dd:ee:ff', 'overview 返回地址预留');
+ok(length(o.leases) == 0, 'overview 租约列表在无租约文件时为空');
+let lanDhcp = o.lan.dhcp;
+ok(lanDhcp.enabled == true && length(lanDhcp.dns) == 0, 'overview 返回 DHCPv4 开关和空 DNS');
+let d = update({ dhcp_enabled: 'x' });
+ok(d.code == 'invalid_dhcp_enabled', '拒绝非法 DHCP 开关');
+d = update({ dns: 'not-an-ip', dns_changed: true });
+ok(d.code == 'invalid_dns', '拒绝非法 DHCP 下发 DNS');
+d = update({ dhcp_enabled: '0' });
+ok(d.ok == false && d.code == 'apply_failed', '离线桩中关闭 DHCP 进入写路径后安全失败');
+let saveRes = invoke('save_reservation', { section: '', base_revision: o.revision, name: 'laptop', mac: '02:22:33:44:55:66', ip: '192.168.105.51' }).value;
+ok(saveRes.ok == false && saveRes.code == 'apply_failed', '离线桩中有效地址预留进入写路径后安全失败');
+saveRes = invoke('save_reservation', { section: '', base_revision: o.revision, name: 'laptop', mac: 'aa:bb:cc:dd:ee:ff', ip: '192.168.105.51' }).value;
+ok(saveRes.code == 'duplicate_reservation', '拒绝重复 MAC 预留');
+saveRes = invoke('save_reservation', { section: '', base_revision: o.revision, name: 'laptop', mac: '02:22:33:44:55:66', ip: '192.168.105.50' }).value;
+ok(saveRes.code == 'duplicate_reserved_ip', '拒绝重复 IP 预留');
+saveRes = invoke('save_reservation', { section: '', base_revision: o.revision, name: 'bad name', mac: '02:22:33:44:55:66', ip: '192.168.105.52' }).value;
+ok(saveRes.code == 'invalid_reservation_name', '拒绝含空格预留名称');
+saveRes = invoke('save_reservation', { section: '', base_revision: o.revision, name: 'bad', mac: '01:00:5e:00:00:01', ip: '192.168.105.52' }).value;
+ok(saveRes.code == 'invalid_mac', '拒绝组播 MAC 预留');
+saveRes = invoke('save_reservation', { section: '', base_revision: o.revision, name: 'bad', mac: '02:22:33:44:55:66', ip: '192.168.106.52' }).value;
+ok(saveRes.code == 'invalid_reserved_ip', '拒绝子网外预留 IP');
+saveRes = invoke('save_reservation', { section: '', base_revision: o.revision, name: 'bad', mac: '02:22:33:44:55:66', ip: '192.168.105.1' }).value;
+ok(saveRes.code == 'invalid_reserved_ip', '拒绝把路由器地址作为预留 IP');
+saveRes = invoke('save_reservation', { section: 'reserved_printer', base_revision: o.revision, name: 'printer', mac: 'aa:bb:cc:dd:ee:ff', ip: '192.168.105.50' }).value;
+ok(saveRes.code == 'no_change', '已有预留原样提交检测无变化');
+saveRes = invoke('save_reservation', { section: '', base_revision: o.revision, name: 'laptop', mac: '02:22:33:44:55:66', ip: '192.168.105.51' }).value;
+let delRes = invoke('delete_reservation', { section: 'missing', base_revision: o.revision }).value;
+ok(delRes.code == 'reservation_not_found', '拒绝删除不存在的预留');
+delRes = invoke('delete_reservation', { section: 'reserved_printer', base_revision: o.revision }).value;
+ok(delRes.ok == false && delRes.code == 'apply_failed', '离线桩中删除预留进入写路径后安全失败');
+
 printf('\n结果：%d 通过，%d 失败\n', passes, fails);
 exit(fails == 0 ? 0 : 1);

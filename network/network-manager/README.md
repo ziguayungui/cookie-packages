@@ -4,11 +4,11 @@ Standalone OpenWrt network management backend, independent from `wifi-manager`. 
 
 ## Package
 
-- `network-manager` 0.1.0-r8 (`noarch`)
+- `network-manager` 0.1.0-r10 (`noarch`)
 - Depends: `rpcd`, `rpcd-mod-ucode`, `ucode-mod-uci`, `ucode-mod-fs`, `ucode-mod-digest`
 - Install path: `network/network-manager` in `cookie-packages`
 
-## Implemented slices (0.1.0-r8)
+## Implemented slices (0.1.0-r10)
 
 Read-only:
 
@@ -22,16 +22,18 @@ Read-only:
 Writable in this slice (only main LAN `lan`, protocol `static`):
 
 - `update_wan {name, base_revision, proto, ipaddr?, gateway?, dns?, username?, password?, timeout?}`: edit an existing IPv4 WAN (`dhcp`, `static`, `pppoe`) with the same durable pending transaction. Static validates CIDR, gateway, DNS list and subnet conflict; PPPoE password is write-only and blank keeps the existing password. `overview` only exposes `has_password`, never `password`; `wan6` stays read-only.
+- `save_reservation {section?, base_revision, name?, mac, ip, timeout?}` / `delete_reservation {section, base_revision, timeout?}`: DHCP host reservations (MAC list, IPv4 in LAN subnet, optional hostname; duplicates rejected; same durable transaction kind `reservation`).
 - `update_lan {base_revision, ipaddr, dhcp_start, dhcp_end, leasetime, timeout?}`:
   - validates IPv4 CIDR, RFC1918-only subnet, prefix 8–29;
   - validates DHCP range inside subnet, excludes router/network/broadcast, max 4096;
   - rejects overlap with other static interface subnets and runtime WAN/local addresses (e.g. `wan2` upstream subnet);
   - validates lease time and detects no-change;
   - updates UCI `network.lan.ipaddr` and `dhcp.lan.start/limit/leasetime`;
+  - `update_lan` 还支持 DHCPv4 开关（`dhcp_enabled=1/0`，省略保持原状）和 DHCP 下发的自定义 IPv4 DNS（`dns_changed=true` + `dns`，留空清除；保留其他 `dhcp_option`，设置 `6,...` 项），写入 `dhcp.lan.ignore` / `dhcp_option`;
   - returns `pending_confirm` with a durable task id.
 - `confirm {task}` / `rollback {task}`.
 
-Not in this slice: guest/IoT network profiles, VLANs, firewall/port forwarding, IPv6 editing, port role edits, DHCP reservations, external-change conflict detection during the pending window. WAN editing now covers DHCP/static IPv4/PPPoE on existing `wan`/`wan2`; `wan6` stays read-only. LAN/Wi-Fi management remain independent.
+Not in this slice: guest/IoT network profiles, VLANs, firewall/port forwarding, IPv6 editing, port role edits, external-change conflict detection during the pending window. WAN editing now covers DHCP/static IPv4/PPPoE on existing `wan`/`wan2`; `wan6` stays read-only. LAN/Wi-Fi management remain independent.
 
 ## Durable commit-confirm (the part Wi-Fi transactions do not yet have)
 
@@ -53,7 +55,7 @@ Known limits: external writes from LuCI/SSH during a pending window are only det
 UCODE=/path/to/ucode sh network/network-manager/tests/run.sh
 ```
 
-48 offline checks pass: overview LAN/DHCP defaults/SSIDs/runtime addresses, 3 WAN entries, port ownership, runtime-unavailable degradation, and validation errors (revision, CIDR, prefix, public subnet, DHCP range/gateway conflicts, WAN overlap, lease, no-change). Mock UCI is read-only, so the valid update path is deliberately expected to fail safely there; actual apply/confirm/rollback is validated on the device.
+64 offline checks pass: overview LAN/DHCP defaults/SSIDs/runtime addresses, 3 WAN entries, port ownership, runtime-unavailable degradation, and validation errors (revision, CIDR, prefix, public subnet, DHCP range/gateway conflicts, WAN overlap, lease, no-change). Mock UCI is read-only, so the valid update path is deliberately expected to fail safely there; actual apply/confirm/rollback is validated on the device.
 
 ## On-device verification (2026-12-21)
 
@@ -73,3 +75,15 @@ make package/network-manager/compile CONFIG_PACKAGE_network-manager=y V=s
 ```
 
 Produces `network-manager-0.1.0-r7.apk`. The LuCI frontend is `luci-app-network-manager` in `cookie-packages-luci`; it depends on this package and uses only the `network.manager` ubus object.
+
+
+## DHCPv4 开关、下发 DNS、地址预留与租约（r10/r4，2026-12-22）
+
+- Overview adds `lan.dhcp.enabled`, `lan.dhcp.dns` (custom DHCP-advertised IPv4 DNS), `reservations[]` (`section,name,macs,ip`) and `leases[]` parsed from `/tmp/dhcp.leases`.
+- `update_lan` extended with optional `dhcp_enabled` (`'1'`/`'0'`; empty keeps current) and write-only-disable-able DNS config (`dns_changed` + `dns`; empty clears). It preserves unrelated `dhcp_option` entries and writes only the `6,...` DNS option, `start`, `limit`, `leasetime` and `ignore`. Existing clients retain addresses when DHCPv4 is disabled; this does not alter IPv6 RA/DHCPv6.
+- `save_reservation` creates/updates a named DHCP `host` section with one or more MACs (colon or dash input normalized, multicast/broadcast/all-zero rejected), IPv4 within the LAN subnet and not gateway/network/broadcast, optional ≤63-byte hostname without spaces, duplicate MAC/IP rejection, `no_change` detection. `delete_reservation` deletes an existing host section. Both use the same file-snapshot pending/watchdog/confirm/rollback flow as LAN/WAN, with `kind=reservation` and target = IP; the helper also verifies dnsmasq is running after reload.
+- UI: main-network dialog adds “DHCPv4 服务器” checkbox and “DHCP 下发的 DNS”; the page adds a “DHCP 地址预留” CRUD table and a read-only “当前 DHCP 租约” table. The shared pending banner labels `地址预留 <IP>` tasks.
+
+Offline suite: **64 passing** (adds DHCP switch/DNS validation, reservation overview, MAC/IP/name/duplicate validation, no-change, delete-not-found and safe write-path failure in mock).
+
+On-device verification (2026-12-22, original backup then restored): baseline overview showed DHCP enabled, DNS `[]`, one real lease `192.168.105.172` for the test host; disabled DHCPv4 + set DNS `1.1.1.1,8.8.8.8` → pending → confirm; re-enabled + cleared DNS → confirm; added reservation `02:aa:bb:cc:dd:ee` at `192.168.105.60`, duplicate MAC rejected, updated to `192.168.105.61` and name `unit-test2`, deleted it; UI verified the new sections, dialog fields, add/confirm and delete/confirm flows; final task null. Restored original network/dhcp/firewall hashes (ac9c…/7366…/ea52…). Not verified: actual client obtaining the reserved address or DHCPv4-disabled renewal (configuration/API/UI validated).
