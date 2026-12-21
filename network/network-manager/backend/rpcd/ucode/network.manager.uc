@@ -340,6 +340,8 @@ function pending_summary() {
 
 	return {
 		id: id,
+		kind: state_field('kind') ?? 'lan',
+		target: state_field('target') ?? 'lan',
 		phase: state == 'pending' ? 'pending_confirm' : state,
 		deadline: deadline != null ? int(deadline) : null,
 		remaining: remaining,
@@ -404,6 +406,8 @@ function interface_summary(name, cfg, rt) {
 			break;
 		}
 
+	let sub = cidr_of_lan(cfg, cfg.netmask);
+
 	return {
 		name: name,
 		proto: cfg.proto ?? null,
@@ -413,7 +417,12 @@ function interface_summary(name, cfg, rt) {
 		l3_device: rt?.l3_device ?? null,
 		ipv4: ipv4,
 		gateway: gateway,
-		dns: rt?.['dns-server'] ?? []
+		dns: rt?.['dns-server'] ?? [],
+		config_ipaddr: sub?.cidr ?? as_array(cfg.ipaddr)[0] ?? null,
+		config_gateway: cfg.gateway ?? null,
+		config_dns: as_array(cfg.dns),
+		username: cfg.username ?? null,
+		has_password: type(cfg.password) == 'string' && cfg.password != ''
 	};
 }
 
@@ -519,6 +528,7 @@ function build_overview() {
 			let s = interface_summary(name, cfg, runtimeMap[name] ?? null);
 
 			s.zone = zone;
+			s.editable = s.proto == 'dhcp' || s.proto == 'static' || s.proto == 'pppoe';
 			push(wan, s);
 			continue;
 		}
@@ -785,6 +795,240 @@ function start_wait_script(id) {
 	run_cmd(`setsid ${TXN_WAIT} ${shell_quote(id)} </dev/null >/dev/null 2>&1 &`);
 }
 
+function dns_array_equal(a, b) {
+	if (length(a ?? []) != length(b ?? []))
+		return false;
+
+	let i = 0;
+
+	for (let item in (a ?? [])) {
+		if (item != (b ?? [])[i])
+			return false;
+		i++;
+	}
+
+	return true;
+}
+
+function parse_dns_input(value) {
+	let list = [];
+	let tokens = split(trim(`${value ?? ''}`), ' ');
+
+	for (let token in tokens) {
+		for (let part in split(token, ',')) {
+			let p = trim(part);
+
+			if (p == '')
+				continue;
+
+			let ip = ipv4_to_int(p);
+
+			if (ip == null)
+				return fail('invalid_dns', `DNS 地址不是合法 IPv4：${p}`);
+
+			let first = (ip >> 24) & 0xFF;
+
+			if (first == 0 || first == 127 || first >= 224)
+				return fail('invalid_dns', `DNS 地址不可用：${p}`);
+
+			push(list, p);
+		}
+	}
+
+	return { ok: true, list: list };
+}
+
+function validate_wan_change(netCfg, a, rtMap, zones) {
+	let name = type(a.name) == 'string' ? trim(a.name) : '';
+	let sec = netCfg[name];
+
+	if (name == '' || !sec || sec['.type'] != 'interface' || (zones[name] ?? null) != 'wan')
+		return fail('wan_not_found', '请选择一个 WAN 接口');
+
+	let curProto = sec.proto ?? '';
+	let proto = type(a.proto) == 'string' ? a.proto : '';
+
+	if (proto != 'dhcp' && proto != 'static' && proto != 'pppoe')
+		return fail('invalid_wan_proto', 'WAN 连接方式必须是 DHCP、静态地址或 PPPoE');
+
+	if (curProto != 'dhcp' && curProto != 'static' && curProto != 'pppoe')
+		return fail('wan_not_editable', `WAN 接口 ${name} 当前协议为 ${curProto}，不在本轮配置范围`);
+
+	let plan = { ok: true, name: name, proto: proto };
+
+	if (proto == 'dhcp') {
+		plan.no_change = curProto == 'dhcp';
+		return plan;
+	}
+
+	if (proto == 'static') {
+		let sub = parse_cidr(a.ipaddr ?? '');
+
+		if (sub == null)
+			return fail('invalid_wan_ipaddr', '静态 WAN 地址必须是 IPv4 CIDR，例如 203.0.113.2/24');
+
+		if (sub.prefix < 1 || sub.prefix > 30)
+			return fail('invalid_prefix', 'WAN 前缀长度须在 1–30 之间');
+
+		let first = (sub.address >> 24) & 0xFF;
+		let second = (sub.address >> 16) & 0xFF;
+
+		if (first == 0 || first == 127 || first >= 224 || (first == 169 && second == 254))
+			return fail('invalid_wan_ipaddr', 'WAN 地址不能使用保留、回环、链路本地或组播地址');
+
+		if (sub.address == sub.network || sub.address == sub.broadcast)
+			return fail('invalid_wan_ipaddr', 'WAN 地址不能是子网地址或广播地址');
+
+		let gw = ipv4_to_int(a.gateway ?? '');
+
+		if (gw == null || (gw & sub.mask) != sub.network || gw == sub.network
+			|| gw == sub.broadcast || gw == sub.address)
+			return fail('invalid_gateway', 'WAN 网关必须是同一子网内的可用 IPv4 地址，且不能等于 WAN 地址');
+
+		let dns = parse_dns_input(a.dns ?? '');
+
+		if (!dns.ok)
+			return dns;
+
+		for (let other in netCfg) {
+			if (other == name || netCfg[other]['.type'] != 'interface')
+				continue;
+
+			for (let value in as_array(netCfg[other].ipaddr)) {
+				let os = parse_cidr(value);
+
+				if (os != null && subnet_overlap(sub, os))
+					return fail('subnet_conflict', `新 WAN 子网与接口 ${other} 的地址 ${os.cidr} 重叠`, { conflict: other });
+			}
+		}
+
+		for (let other in rtMap) {
+			if (other == name)
+				continue;
+
+			for (let item in (rtMap[other]?.['ipv4-address'] ?? [])) {
+				let os = ipv4_range_of_status(item);
+
+				if (os != null && subnet_overlap(sub, os))
+					return fail('subnet_conflict', `新 WAN 子网与接口 ${other} 的运行地址 ${os.cidr} 重叠`, { conflict: other });
+			}
+		}
+
+		let curSub = cidr_of_lan(sec, sec.netmask);
+		let currentDns = as_array(sec.dns);
+
+		plan.no_change = curProto == 'static' && curSub != null && curSub.cidr == sub.cidr
+			&& (sec.gateway ?? '') == int_to_ipv4(gw) && dns_array_equal(currentDns, dns.list);
+		plan.ipaddr = sub.cidr;
+		plan.address = sub.address;
+		plan.prefix = sub.prefix;
+		plan.gateway = int_to_ipv4(gw);
+		plan.dns = dns.list;
+
+		return plan;
+	}
+
+	/* PPPoE */
+	let username = trim(`${a.username ?? ''}`);
+
+	if (username == '' || length(username) > 128)
+		return fail('invalid_pppoe_username', 'PPPoE 用户名不能为空，且不超过 128 字节');
+
+	for (let i = 0; i < length(username); i++) {
+		let c = ord(username, i);
+
+		if (c < 32 || c == 127)
+			return fail('invalid_pppoe_username', 'PPPoE 用户名不能包含控制字符');
+	}
+
+	let password = `${a.password ?? ''}`;
+
+	if (password != '') {
+		if (length(password) > 256)
+			return fail('invalid_pppoe_password', 'PPPoE 密码不超过 256 字节');
+
+		for (let i = 0; i < length(password); i++) {
+			let c = ord(password, i);
+
+			if (c == 0 || c == 10 || c == 13)
+				return fail('invalid_pppoe_password', 'PPPoE 密码不能包含 NUL 或换行');
+		}
+	}
+
+	let hasPassword = curProto == 'pppoe' && type(sec.password) == 'string' && sec.password != '';
+
+	if (password == '' && !hasPassword)
+		return fail('password_required', '首次配置 PPPoE 必须填写密码');
+
+	plan.no_change = curProto == 'pppoe' && (sec.username ?? '') == username && password == '';
+	plan.username = username;
+	plan.password = password == '' ? null : password;
+	return plan;
+}
+
+function apply_wan_uci(plan) {
+	let c = uci.cursor();
+
+	if (!c.load('network'))
+		die('无法读取 network 配置');
+
+	c.set('network', plan.name, 'proto', plan.proto);
+
+	if (plan.proto == 'static') {
+		c.set('network', plan.name, 'ipaddr', plan.ipaddr);
+		c.delete('network', plan.name, 'netmask');
+		c.set('network', plan.name, 'gateway', plan.gateway);
+		c.delete('network', plan.name, 'dns');
+
+		for (let d in plan.dns)
+			c.list_append('network', plan.name, 'dns', d);
+
+		c.delete('network', plan.name, 'username');
+		c.delete('network', plan.name, 'password');
+	}
+	else if (plan.proto == 'pppoe') {
+		c.delete('network', plan.name, 'ipaddr');
+		c.delete('network', plan.name, 'netmask');
+		c.delete('network', plan.name, 'gateway');
+		c.delete('network', plan.name, 'dns');
+		c.set('network', plan.name, 'username', plan.username);
+
+		if (plan.password != null)
+			c.set('network', plan.name, 'password', plan.password);
+	}
+	else {
+		c.delete('network', plan.name, 'ipaddr');
+		c.delete('network', plan.name, 'netmask');
+		c.delete('network', plan.name, 'gateway');
+		c.delete('network', plan.name, 'dns');
+		c.delete('network', plan.name, 'username');
+		c.delete('network', plan.name, 'password');
+	}
+
+	if (!c.commit('network'))
+		die('提交 WAN 配置失败');
+}
+
+function verify_wan_runtime(name, proto) {
+	for (let i = 0; i < 12; i++) {
+		let dump = ubus_json('network.interface dump');
+		let found = null;
+
+		for (let it in (dump?.interface ?? []))
+			if (it.interface == name) {
+				found = it;
+				break;
+			}
+
+		if (found != null && found.proto == proto)
+			return true;
+
+		run_cmd('sleep 1');
+	}
+
+	return false;
+}
+
 // ---- ubus methods -------------------------------------------------------
 
 const methods = {
@@ -900,6 +1144,8 @@ const methods = {
 				fs.writefile(tmpDir + '/state', 'pending');
 				fs.writefile(tmpDir + '/deadline', sprintf('%d', deadline));
 				fs.writefile(tmpDir + '/timeout', sprintf('%d', timeout));
+				fs.writefile(tmpDir + '/kind', 'lan');
+				fs.writefile(tmpDir + '/target', LAN);
 				fs.writefile(tmpDir + '/needs_final', changedIp ? '1' : '0');
 				fs.writefile(tmpDir + '/old_host', int_to_ipv4(current.address));
 				fs.writefile(tmpDir + '/new_host', int_to_ipv4(wanted.address));
@@ -969,6 +1215,147 @@ const methods = {
 		}
 	},
 
+	/* Edit one existing WAN interface: DHCP / static IPv4 / PPPoE.
+	 * Uses the same durable commit-confirm transaction as LAN, but does not
+	 * create a LAN alias. A failed PPPoE auth or lost uplink can be rolled
+	 * back; the local LAN management address is untouched. */
+	update_wan: {
+		args: {
+			name: '',
+			base_revision: '',
+			proto: '',
+			ipaddr: '',
+			gateway: '',
+			dns: '',
+			username: '',
+			password: '',
+			timeout: 0
+		},
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary();
+
+			if (task != null) {
+				req.reply(fail('busy', '已有网络配置任务正在执行', { task: task }));
+				return null;
+			}
+
+			let rev = config_revision();
+
+			if (a.base_revision != rev) {
+				req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev }));
+				return null;
+			}
+
+			let netCfg = read_config('network');
+			let fwCfg = read_config('firewall');
+			let zones = zone_of_network(fwCfg);
+			let rt = runtime_interfaces();
+			let plan = validate_wan_change(netCfg, a, rt.map, zones);
+
+			if (!plan.ok) {
+				req.reply(plan);
+				return null;
+			}
+
+			if (plan.no_change) {
+				req.reply(fail('no_change', '配置没有变化'));
+				return null;
+			}
+
+			let rawNetwork = read_text(NETWORK_FILE);
+			let rawDhcp = read_text(DHCP_FILE);
+
+			if (rawNetwork == null || rawDhcp == null) {
+				req.reply(fail('config_unreadable', '无法读取 network/dhcp 配置'));
+				return null;
+			}
+
+			let timeout = timeout_from_arg(a.timeout);
+			let id = sprintf('%d', time());
+			let tmpDir = STATE_DIR + '/.pending.new';
+			let deadline = time() + timeout;
+
+			try {
+				run_cmd('rm -rf ' + shell_quote(tmpDir) + ' && mkdir -p ' + shell_quote(tmpDir) + ' && chmod 700 ' + shell_quote(STATE_DIR) + ' ' + shell_quote(tmpDir));
+				fs.writefile(tmpDir + '/before.network', rawNetwork);
+				fs.writefile(tmpDir + '/before.dhcp', rawDhcp);
+				fs.writefile(tmpDir + '/id', id);
+
+				apply_wan_uci(plan);
+
+				let finalNetwork = read_text(NETWORK_FILE);
+				let finalDhcp = read_text(DHCP_FILE);
+
+				if (finalNetwork == null || finalDhcp == null)
+					die('无法保存修改后的最终快照');
+
+				fs.writefile(tmpDir + '/final.network', finalNetwork);
+				fs.writefile(tmpDir + '/final.dhcp', finalDhcp);
+				fs.writefile(tmpDir + '/state', 'pending');
+				fs.writefile(tmpDir + '/deadline', sprintf('%d', deadline));
+				fs.writefile(tmpDir + '/timeout', sprintf('%d', timeout));
+				fs.writefile(tmpDir + '/kind', 'wan');
+				fs.writefile(tmpDir + '/target', plan.name);
+				fs.writefile(tmpDir + '/needs_final', '0');
+
+				if (exists(PENDING_DIR))
+					die('已有的待确认事务目录未清理');
+
+				if (!fs.rename(tmpDir, PENDING_DIR))
+					die('无法保存待确认事务');
+
+				start_wait_script(id);
+				reload_network_and_dhcp();
+
+				let verified = verify_wan_runtime(plan.name, plan.proto);
+
+				if (!verified) {
+					let rb = run_txn_helper('rollback', id);
+					req.reply(fail('apply_failed', 'WAN 运行状态验证失败，已回滚到修改前配置', {
+						rolled_back: index(rb, 'OK') >= 0,
+						revision: config_revision(),
+						expected_proto: plan.proto
+					}));
+					return null;
+				}
+
+				let still = pending_summary();
+
+				if (still == null || still.id != id || still.phase != 'pending_confirm') {
+					req.reply(fail('apply_failed', '试用期在验证期间已结束，配置已自动回滚',
+						{ rolled_back: true, revision: config_revision() }));
+					return null;
+				}
+
+				req.reply({
+					ok: true,
+					status: 'pending_confirm',
+					task: id,
+					kind: 'wan',
+					target: plan.name,
+					proto: plan.proto,
+					timeout: timeout,
+					deadline: deadline,
+					needs_final: false,
+					revision: config_revision()
+				});
+			}
+			catch (e) {
+				run_cmd('rm -rf ' + shell_quote(tmpDir));
+				restore_own_files(rawNetwork, rawDhcp);
+
+				if (exists(PENDING_DIR))
+					run_cmd('rm -rf ' + shell_quote(PENDING_DIR));
+
+				req.reply(fail('apply_failed', `应用 WAN 配置失败并已恢复：${e}`,
+					{ rolled_back: true, revision: config_revision() }));
+			}
+
+			return null;
+		}
+	},
+
 	confirm: {
 		args: { task: '' },
 		call: function(req) {
@@ -986,6 +1373,8 @@ const methods = {
 			}
 
 			let meta = {
+				kind: task.kind,
+				target: task.target,
 				needs_final: task.needs_final,
 				old_host: task.old_host,
 				new_host: task.new_host,
@@ -1004,6 +1393,8 @@ const methods = {
 				ok: true,
 				status: 'confirmed',
 				task: id,
+				kind: meta.kind,
+				target: meta.target,
 				needs_final: meta.needs_final,
 				old_host: meta.old_host,
 				new_host: meta.new_host,

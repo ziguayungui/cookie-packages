@@ -49,6 +49,10 @@ ok(length(o.networks) == 1, '本地网络只包含 lan');
 ok(length(o.wan) == 3, '识别三条 WAN/wan6 接口');
 let wan2 = find(o.wan, w => w.name == 'wan2');
 ok(wan2 && wan2.up == true && wan2.gateway == '192.168.99.1' && wan2.zone == 'wan', 'wan2 状态、网关、zone 正确');
+let wan = find(o.wan, w => w.name == 'wan');
+ok(wan && wan.editable == true && wan.proto == 'dhcp' && wan.has_password == false, 'WAN wan 可编辑且不含密码');
+let wan6 = find(o.wan, w => w.name == 'wan6');
+ok(wan6 && wan6.editable == false, 'wan6 是 IPv6-only，不可在本轮编辑');
 let lan1 = find(o.ports, p => p.name == 'lan1');
 ok(lan1 && lan1.owner == 'wan2' && lan1.carrier == true, 'lan1 端口归属 wan2');
 let lan2 = find(o.ports, p => p.name == 'lan2');
@@ -115,6 +119,46 @@ ok(r.ok == false && r.code == 'subnet_conflict' && r.conflict == 'wan2', '拒绝
 
 r = update({ ipaddr: '192.168.105.2/24', dhcp_start: '192.168.105.100', dhcp_end: '192.168.105.249' });
 ok(r.ok == false && r.code == 'apply_failed', '离线桩中有效变更进入写路径后安全失败（不崩溃）');
+
+printf('\n[WAN validation]\n');
+function updateWan(changes) {
+	let a = {
+		name: 'wan', base_revision: o.revision, proto: 'dhcp', ipaddr: '', gateway: '',
+		dns: '', username: '', password: ''
+	};
+	for (let k in (changes ?? {})) a[k] = changes[k];
+	return invoke('update_wan', a).value;
+}
+let w = updateWan({ name: 'nope', proto: 'dhcp' });
+ok(w.code == 'wan_not_found', '拒绝不存在的 WAN 接口');
+w = updateWan({ name: 'wan6', proto: 'dhcp' });
+ok(w.code == 'wan_not_editable', '拒绝编辑 IPv6-only wan6');
+w = updateWan({ proto: 'pptp' });
+ok(w.code == 'invalid_wan_proto', '拒绝不支持的 WAN 协议');
+w = updateWan({ proto: 'dhcp' });
+ok(w.code == 'no_change', 'DHCP → DHCP 检测无变化');
+w = updateWan({ proto: 'static', ipaddr: '203.0.113.2', gateway: '203.0.113.1' });
+ok(w.code == 'invalid_wan_ipaddr', '静态 WAN 拒绝缺少前缀的 CIDR');
+w = updateWan({ proto: 'static', ipaddr: '203.0.113.2/31', gateway: '203.0.113.1' });
+ok(w.code == 'invalid_prefix', '静态 WAN 拒绝 /31');
+w = updateWan({ proto: 'static', ipaddr: '127.0.0.2/24', gateway: '127.0.0.1' });
+ok(w.code == 'invalid_wan_ipaddr', '静态 WAN 拒绝回环地址');
+w = updateWan({ proto: 'static', ipaddr: '203.0.113.2/24', gateway: '203.0.114.1' });
+ok(w.code == 'invalid_gateway', '静态 WAN 拒绝不在子网的网关');
+w = updateWan({ proto: 'static', ipaddr: '203.0.113.2/24', gateway: '203.0.113.2' });
+ok(w.code == 'invalid_gateway', '静态 WAN 拒绝网关等于自身地址');
+w = updateWan({ proto: 'static', ipaddr: '203.0.113.2/24', gateway: '203.0.113.1', dns: '1.1.1.1, nope' });
+ok(w.code == 'invalid_dns', '静态 WAN 拒绝非法 DNS');
+w = updateWan({ proto: 'static', ipaddr: '192.168.105.2/24', gateway: '192.168.105.1' });
+ok(w.ok == false && w.code == 'subnet_conflict' && w.conflict == 'lan', '静态 WAN 拒绝与 LAN 子网重叠');
+w = updateWan({ proto: 'pppoe', username: 'user@isp', password: '' });
+ok(w.code == 'password_required', '首次 PPPoE 必须提供密码');
+w = updateWan({ proto: 'pppoe', username: '   ', password: 'secret' });
+ok(w.code == 'invalid_pppoe_username', 'PPPoE 拒绝空用户名');
+w = updateWan({ proto: 'static', ipaddr: '203.0.113.2/24', gateway: '203.0.113.1', dns: '1.1.1.1,8.8.8.8' });
+ok(w.ok == false && w.code == 'apply_failed', '离线桩中有效静态 WAN 变更进入写路径后安全失败');
+w = updateWan({ proto: 'pppoe', username: 'user@isp', password: 'secret' });
+ok(w.ok == false && w.code == 'apply_failed', '离线桩中有效 PPPoE 变更进入写路径后安全失败');
 
 printf('\n结果：%d 通过，%d 失败\n', passes, fails);
 exit(fails == 0 ? 0 : 1);

@@ -4,11 +4,11 @@ Standalone OpenWrt network management backend, independent from `wifi-manager`. 
 
 ## Package
 
-- `network-manager` 0.1.0-r7 (`noarch`)
+- `network-manager` 0.1.0-r8 (`noarch`)
 - Depends: `rpcd`, `rpcd-mod-ucode`, `ucode-mod-uci`, `ucode-mod-fs`, `ucode-mod-digest`
 - Install path: `network/network-manager` in `cookie-packages`
 
-## First vertical slice (0.1.0-r7)
+## Implemented slices (0.1.0-r8)
 
 Read-only:
 
@@ -21,6 +21,7 @@ Read-only:
 
 Writable in this slice (only main LAN `lan`, protocol `static`):
 
+- `update_wan {name, base_revision, proto, ipaddr?, gateway?, dns?, username?, password?, timeout?}`: edit an existing IPv4 WAN (`dhcp`, `static`, `pppoe`) with the same durable pending transaction. Static validates CIDR, gateway, DNS list and subnet conflict; PPPoE password is write-only and blank keeps the existing password. `overview` only exposes `has_password`, never `password`; `wan6` stays read-only.
 - `update_lan {base_revision, ipaddr, dhcp_start, dhcp_end, leasetime, timeout?}`:
   - validates IPv4 CIDR, RFC1918-only subnet, prefix 8–29;
   - validates DHCP range inside subnet, excludes router/network/broadcast, max 4096;
@@ -30,7 +31,7 @@ Writable in this slice (only main LAN `lan`, protocol `static`):
   - returns `pending_confirm` with a durable task id.
 - `confirm {task}` / `rollback {task}`.
 
-Not in this slice: WAN editing, guest/IoT network profiles, VLANs, firewall/port forwarding, IPv6 editing, DHCP reservations, external-change conflict detection during the pending window. Those remain for later slices.
+Not in this slice: guest/IoT network profiles, VLANs, firewall/port forwarding, IPv6 editing, port role edits, DHCP reservations, external-change conflict detection during the pending window. WAN editing now covers DHCP/static IPv4/PPPoE on existing `wan`/`wan2`; `wan6` stays read-only. LAN/Wi-Fi management remain independent.
 
 ## Durable commit-confirm (the part Wi-Fi transactions do not yet have)
 
@@ -52,7 +53,7 @@ Known limits: external writes from LuCI/SSH during a pending window are only det
 UCODE=/path/to/ucode sh network/network-manager/tests/run.sh
 ```
 
-31 offline checks pass: overview LAN/DHCP defaults/SSIDs/runtime addresses, 3 WAN entries, port ownership, runtime-unavailable degradation, and validation errors (revision, CIDR, prefix, public subnet, DHCP range/gateway conflicts, WAN overlap, lease, no-change). Mock UCI is read-only, so the valid update path is deliberately expected to fail safely there; actual apply/confirm/rollback is validated on the device.
+48 offline checks pass: overview LAN/DHCP defaults/SSIDs/runtime addresses, 3 WAN entries, port ownership, runtime-unavailable degradation, and validation errors (revision, CIDR, prefix, public subnet, DHCP range/gateway conflicts, WAN overlap, lease, no-change). Mock UCI is read-only, so the valid update path is deliberately expected to fail safely there; actual apply/confirm/rollback is validated on the device.
 
 ## On-device verification (2026-12-21)
 
@@ -63,6 +64,7 @@ Target: FiberHome HG5585F CU (Airoha AN7581), dual MT7916AN, PonWrt snapshot. De
 - LAN IP change `192.168.105.1/24 → 192.168.105.2/24`: during trial, netifd reported both `192.168.105.2/24` and `192.168.105.1/24`; SSH via both addresses worked after the dropbear restart fix. Confirming removed `192.168.105.1`, `pending` became empty and task null; the original files were restored and the device rebooted to verify baseline hashes.
 - UI r2: overview page, four-field edit dialog, pending banner with countdown and confirm/rollback buttons, confirmation notification and banner removal verified; rollback removed the banner and restored the previous DHCP values.
 - Post-test restored `/etc/config/network` hash `ac9c861486f39b4d318d0a18156ddfdeb371f6563fa654b03cb51e6bbf57979c` and `/etc/config/dhcp` hash `7366aebb5bbce2ad5de84ae4559ad7d6566afcee8ab62b60686854903bb3254f`.
+- WAN (r8/r3): `wan` (pon0, down) DHCP → static `203.0.113.2/24`, gateway `203.0.113.1`, DNS `1.1.1.1, 8.8.8.8`: pending → confirmed; unconfirmed static timeout restored DHCP. PPPoE with username and write-only password: pending; UCI had password (not printed), overview exposed only `has_password=true`; unconfirmed PPPoE timeout returned to the previous static snapshot. Then switched back to DHCP and confirmed. Restored original config files and rebooted to recover lab routing. Tests were run only on down `wan`, never active `wan2`; target has unrelated active `wan2` on lan1.
 
 ## Build
 
