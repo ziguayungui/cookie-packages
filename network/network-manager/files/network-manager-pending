@@ -1,0 +1,97 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Durable transaction helper for network-manager.
+# All state mutations and snapshot restores are serialized with flock(1).
+
+BASE=/etc/network-manager
+DIR="$BASE/pending"
+LOCK="$BASE/lock"
+SELF=/usr/libexec/network-manager-pending
+
+log() {
+	logger -t network-manager "$*" 2>/dev/null || true
+}
+
+do_reload() {
+	ubus call network reload >/dev/null 2>&1
+	sleep 1
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1
+	[ -x /etc/init.d/odhcpd ] && /etc/init.d/odhcpd reload >/dev/null 2>&1
+	[ -x /etc/init.d/dropbear ] && /etc/init.d/dropbear restart >/dev/null 2>&1
+	sleep 1
+}
+
+copy_before() {
+	cp "$DIR/before.network" /etc/config/network || return 1
+	cp "$DIR/before.dhcp" /etc/config/dhcp || return 1
+}
+
+copy_final() {
+	cp "$DIR/final.network" /etc/config/network || return 1
+	cp "$DIR/final.dhcp" /etc/config/dhcp || return 1
+}
+
+CMD="${1:-}"
+ID="${2:-}"
+
+mkdir -p "$BASE" || exit 1
+exec 9>"$LOCK" || exit 1
+attempt=0
+while ! flock -x -n 9; do
+	attempt=$((attempt + 1))
+	[ "$attempt" -ge 10 ] && { echo "ERR:lock_timeout"; exit 1; }
+	sleep 1
+done
+
+if [ "$CMD" = "boot" ]; then
+	[ -d "$DIR" ] || exit 0
+	state=$(cat "$DIR/state" 2>/dev/null || echo pending)
+	if [ "$state" = "confirmed" ]; then
+		copy_final && log "boot: finalized confirmed network transaction"
+	else
+		copy_before && log "boot: rolled back unconfirmed network transaction"
+	fi
+	rm -rf "$DIR"
+	exit 0
+fi
+
+[ -d "$DIR" ] || { echo "ERR:no_task"; exit 1; }
+cur=$(cat "$DIR/id" 2>/dev/null || true)
+[ -n "$ID" ] && [ "$cur" = "$ID" ] || { echo "ERR:task_mismatch"; exit 1; }
+state=$(cat "$DIR/state" 2>/dev/null || true)
+
+case "$CMD" in
+	confirm)
+		[ "$state" = "pending" ] || { echo "ERR:not_pending:$state"; exit 1; }
+		now=$(date +%s)
+		deadline=$(cat "$DIR/deadline" 2>/dev/null || echo 0)
+		[ "$now" -le "$deadline" ] || { echo "ERR:task_expired"; exit 1; }
+		printf 'confirmed' > "$DIR/state.tmp" || { echo "ERR:state_write"; exit 1; }
+		mv -f "$DIR/state.tmp" "$DIR/state" || { echo "ERR:state_commit"; exit 1; }
+		echo "OK"
+		exit 0
+		;;
+	finalize)
+		[ "$state" = "confirmed" ] || { echo "ERR:not_confirmed:$state"; exit 1; }
+		needs=$(cat "$DIR/needs_final" 2>/dev/null || echo 1)
+		if [ "$needs" = "1" ]; then
+			copy_final || { echo "ERR:copy_final"; exit 1; }
+			do_reload
+		fi
+		rm -rf "$DIR"
+		echo "OK"
+		exit 0
+		;;
+	rollback)
+		[ "$state" = "pending" ] || { echo "ERR:not_pending:$state"; exit 1; }
+		copy_before || { echo "ERR:copy_before"; exit 1; }
+		do_reload
+		rm -rf "$DIR"
+		echo "OK"
+		exit 0
+		;;
+	*)
+		echo "ERR:unknown_command"
+		exit 1
+		;;
+esac

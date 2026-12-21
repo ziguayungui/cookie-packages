@@ -1,0 +1,38 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Independent per-transaction watchdog. Runs detached from rpcd so a
+# rpcd/network reload cannot discard a pending network rollback.
+
+BASE=/etc/network-manager
+DIR="$BASE/pending"
+HELPER=/usr/libexec/network-manager-pending
+ID="${1:-}"
+
+[ -n "$ID" ] || exit 1
+
+while [ -d "$DIR" ]; do
+	cur=$(cat "$DIR/id" 2>/dev/null) || exit 0
+	[ "$cur" = "$ID" ] || exit 0
+	state=$(cat "$DIR/state" 2>/dev/null) || exit 0
+
+	case "$state" in
+		pending)
+			now=$(date +%s)
+			deadline=$(cat "$DIR/deadline" 2>/dev/null || echo 0)
+			if [ "$now" -ge "$deadline" ]; then
+				"$HELPER" rollback "$ID" >/dev/null 2>&1 && exit 0
+			fi
+			;;
+		confirmed)
+			sleep 1
+			"$HELPER" finalize "$ID" >/dev/null 2>&1 && exit 0
+			;;
+		*)
+			exit 0
+			;;
+	esac
+
+	sleep 1
+done
+
+exit 0

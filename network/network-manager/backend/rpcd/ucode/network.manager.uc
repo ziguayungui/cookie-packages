@@ -1,0 +1,1047 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: MIT
+//
+// network.manager — standalone network management backend (rpcd/ubus)
+//
+// First vertical slice (independent from wifi.manager):
+//   * read-only network overview: local network, WAN interfaces, ports
+//   * edit the main LAN interface IPv4 address and its DHCP pool/lease
+//   * durable commit-confirm transaction spanning /etc/config/network and dhcp
+//
+// Configuration is read through UCI. Runtime facts come from netifd's ubus
+// objects. No network/wireless secrets are returned by this API.
+
+'use strict';
+
+const fs = require('fs');
+const uci = require('uci');
+const digest = require('digest');
+
+const NETWORK_FILE = '/etc/config/network';
+const DHCP_FILE = '/etc/config/dhcp';
+const FIREWALL_FILE = '/etc/config/firewall';
+const WIRELESS_FILE = '/etc/config/wireless';
+
+const STATE_DIR = '/etc/network-manager';
+const PENDING_DIR = STATE_DIR + '/pending';
+const TXN_HELPER = '/usr/libexec/network-manager-pending';
+const TXN_WAIT = '/usr/libexec/network-manager-wait';
+const LAN = 'lan';
+const DEFAULT_TIMEOUT = 120;
+const MIN_TIMEOUT = 15;
+const MAX_TIMEOUT = 300;
+
+function fail(code, error, extra) {
+	let r = { ok: false, code: code, error: error };
+
+	if (extra != null)
+		for (let k in extra)
+			r[k] = extra[k];
+
+	return r;
+}
+
+function read_text(path) {
+	try {
+		let s = fs.readfile(path);
+		return type(s) == 'string' ? s : null;
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function exists(path) {
+	try {
+		return fs.stat(path) != null;
+	}
+	catch (e) {
+		return false;
+	}
+}
+
+function run_cmd(cmd) {
+	let p = null;
+	let out = '';
+
+	try {
+		p = fs.popen(cmd, 'r');
+		if (p) {
+			let s = p.read('all');
+			out = type(s) == 'string' ? s : '';
+			p.close();
+		}
+	}
+	catch (e) {
+	}
+
+	return out;
+}
+
+function ubus_json(cmd) {
+	let raw = run_cmd('/bin/ubus call ' + cmd + ' 2>/dev/null');
+	if (raw == '')
+		return null;
+
+	try {
+		let data = json(raw);
+		return type(data) == 'object' ? data : null;
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function shell_quote(value) {
+	if (value == null)
+		return "''";
+	return "'" + replace(`${value}`, "'", "'\\''") + "'";
+}
+
+/* UCI string-or-list options are normalized to arrays. */
+function as_array(value) {
+	if (value == null)
+		return [];
+
+	if (type(value) == 'array')
+		return value;
+
+	return [ value ];
+}
+
+function read_config(name) {
+	let cursor = uci.cursor();
+	let cfg = {};
+
+	try {
+		if (!cursor.load(name))
+			return {};
+
+		cfg = cursor.get_all(name) ?? {};
+	}
+	catch (e) {
+		return {};
+	}
+
+	let out = {};
+
+	for (let key in cfg) {
+		let sec = cfg[key];
+
+		if (type(sec) == 'object' && sec['.type']) {
+			let copy = {};
+
+			for (let field in sec)
+				copy[field] = sec[field];
+
+			out[key] = copy;
+		}
+	}
+
+	return out;
+}
+
+function interface_sections(cfg) {
+	let out = {};
+
+	for (let k in cfg)
+		if (cfg[k]['.type'] == 'interface')
+			out[k] = cfg[k];
+
+	return out;
+}
+
+function zone_of_network(fw) {
+	let map = {};
+
+	for (let k in fw) {
+		let sec = fw[k];
+
+		if (sec['.type'] != 'zone' || type(sec.name) != 'string')
+			continue;
+
+		for (let n in as_array(sec.network))
+			if (type(n) == 'string')
+				map[n] = sec.name;
+	}
+
+	return map;
+}
+
+function config_revision() {
+	let network = read_text(NETWORK_FILE) ?? '';
+	let dhcp = read_text(DHCP_FILE) ?? '';
+
+	return digest.sha256(network + '\n--dhcp--\n' + dhcp);
+}
+
+// ---- IPv4 helpers -------------------------------------------------------
+
+function ipv4_to_int(s) {
+	if (type(s) != 'string')
+		return null;
+
+	let m = match(s, /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+
+	if (m == null)
+		return null;
+
+	let parts = [];
+
+	for (let i = 1; i <= 4; i++) {
+		let n = int(m[i]);
+
+		if (n < 0 || n > 255)
+			return null;
+
+		push(parts, n);
+	}
+
+	return parts[0] * 16777216 + parts[1] * 65536 + parts[2] * 256 + parts[3];
+}
+
+function int_to_ipv4(n) {
+	let x = int(n) & 0xFFFFFFFF;
+
+	return sprintf('%d.%d.%d.%d',
+		(x >> 24) & 0xFF, (x >> 16) & 0xFF, (x >> 8) & 0xFF, x & 0xFF);
+}
+
+function parse_cidr(s) {
+	if (type(s) != 'string')
+		return null;
+
+	let m = match(s, /^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\/([0-9]{1,2})$/);
+
+	if (m == null)
+		return null;
+
+	let ip = ipv4_to_int(m[1]);
+	let prefix = int(m[2]);
+
+	if (ip == null || prefix < 0 || prefix > 32)
+		return null;
+
+	let mask = prefix == 0 ? 0 : ((0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF);
+	let network = ip & mask;
+	let broadcast = (network | (~mask & 0xFFFFFFFF)) & 0xFFFFFFFF;
+
+	return {
+		address: ip,
+		prefix: prefix,
+		mask: mask,
+		network: network,
+		broadcast: broadcast,
+		cidr: `${int_to_ipv4(ip)}/${prefix}`
+	};
+}
+
+function cidr_of_lan(lan, netmask) {
+	let raw = as_array(lan.ipaddr)[0] ?? null;
+
+	if (raw == null)
+		return null;
+
+	if (index(raw, '/') >= 0)
+		return parse_cidr(raw);
+
+	if (netmask != null) {
+		let mask = ipv4_to_int(netmask);
+
+		if (mask == null)
+			return null;
+
+		let prefix = 0;
+
+		for (let i = 0; i < 32; i++)
+			if ((mask >> (31 - i)) & 1)
+				prefix++;
+
+		return parse_cidr(`${raw}/${prefix}`);
+	}
+
+	return parse_cidr(`${raw}/24`);
+}
+
+function is_rfc1918_subnet(sub) {
+	/* Require the whole subnet to fit in a private range. */
+	if (sub.prefix >= 8 && (sub.network & 0xFF000000) == 0x0A000000)
+		return true;
+
+	if (sub.prefix >= 12 && (sub.network & 0xFFF00000) == 0xAC100000)
+		return true;
+
+	if (sub.prefix >= 16 && (sub.network & 0xFFFF0000) == 0xC0A80000)
+		return true;
+
+	return false;
+}
+
+function subnet_overlap(a, b) {
+	return a.network <= b.broadcast && b.network <= a.broadcast;
+}
+
+function dhcp_effective(section) {
+	let start = int(section?.start ?? 100);
+	let limit = int(section?.limit ?? 150);
+	let leasetime = section?.leasetime ?? '12h';
+
+	return { start: start, limit: limit, leasetime: leasetime };
+}
+
+function ipv4_range_of_status(entry) {
+	let prefix = int(entry.mask ?? 32);
+	return parse_cidr(`${entry.address}/${prefix}`);
+}
+
+function find_ipv4_in_status(status, sub) {
+	let list = status?.['ipv4-address'] ?? [];
+
+	for (let item in list) {
+		if (item.address == int_to_ipv4(sub.address) && int(item.mask ?? 32) == sub.prefix)
+			return true;
+	}
+
+	return false;
+}
+
+function valid_leasetime(s) {
+	if (type(s) != 'string')
+		return false;
+
+	return match(s, /^(infinite|[0-9]+[smhdw]?)$/) != null;
+}
+
+// ---- Pending transaction state -----------------------------------------
+
+function state_field(name) {
+	let s = read_text(PENDING_DIR + '/' + name);
+	return s == null ? null : trim(s);
+}
+
+function pending_summary() {
+	if (!exists(PENDING_DIR))
+		return null;
+
+	let id = state_field('id');
+	let state = state_field('state');
+
+	if (!id || !state)
+		return null;
+
+	let deadline = state_field('deadline');
+	let remaining = null;
+
+	if (deadline != null) {
+		remaining = int(deadline) - time();
+		if (remaining < 0)
+			remaining = 0;
+	}
+
+	return {
+		id: id,
+		phase: state == 'pending' ? 'pending_confirm' : state,
+		deadline: deadline != null ? int(deadline) : null,
+		remaining: remaining,
+		timeout: state_field('timeout') != null ? int(state_field('timeout')) : null,
+		old_host: state_field('old_host'),
+		new_host: state_field('new_host'),
+		old_cidr: state_field('old_cidr'),
+		new_cidr: state_field('new_cidr'),
+		needs_final: state_field('needs_final') == '1'
+	};
+}
+
+function run_txn_helper(action, id) {
+	return run_cmd(TXN_HELPER + ' ' + action + ' ' + shell_quote(id) + ' 2>&1');
+}
+
+function timeout_from_arg(value) {
+	let t = int(value ?? 0);
+
+	if (t <= 0)
+		t = DEFAULT_TIMEOUT;
+
+	if (t < MIN_TIMEOUT)
+		t = MIN_TIMEOUT;
+
+	if (t > MAX_TIMEOUT)
+		t = MAX_TIMEOUT;
+
+	return t;
+}
+
+// ---- Read model ---------------------------------------------------------
+
+function runtime_interfaces() {
+	let dump = ubus_json('network.interface dump');
+	let list = dump?.interface;
+
+	if (type(list) != 'array')
+		return { ok: false, error: 'network.interface dump 不可用', list: [], map: {} };
+
+	let map = {};
+
+	for (let i in list)
+		if (i.interface)
+			map[i.interface] = i;
+
+	return { ok: true, list: list, map: map };
+}
+
+function interface_summary(name, cfg, rt) {
+	let ipv4 = [];
+
+	for (let a in (rt?.['ipv4-address'] ?? []))
+		push(ipv4, `${a.address}/${a.mask}`);
+
+	let route = rt?.route ?? [];
+	let gateway = null;
+
+	for (let r in route)
+		if (r.target == '0.0.0.0' && r.mask == 0) {
+			gateway = r.nexthop ?? null;
+			break;
+		}
+
+	return {
+		name: name,
+		proto: cfg.proto ?? null,
+		device: cfg.device ?? null,
+		up: rt ? rt.up === true : false,
+		pending: rt ? rt.pending === true : false,
+		l3_device: rt?.l3_device ?? null,
+		ipv4: ipv4,
+		gateway: gateway,
+		dns: rt?.['dns-server'] ?? []
+	};
+}
+
+function wifi_usage_by_network() {
+	let usage = {};
+	let wl = read_config('wireless');
+
+	for (let k in wl) {
+		let sec = wl[k];
+
+		if (sec['.type'] != 'wifi-iface')
+			continue;
+
+		for (let n in as_array(sec.network)) {
+			if (type(n) != 'string')
+				continue;
+
+			if (!usage[n])
+				usage[n] = [];
+
+			push(usage[n], {
+				section: k,
+				ssid: sec.ssid ?? '',
+				disabled: sec.disabled == '1'
+			});
+		}
+	}
+
+	return usage;
+}
+
+function build_lan_view(cfg, dhcp_cfg, rt, usage, bridge) {
+	let sub = cidr_of_lan(cfg, cfg.netmask);
+	let d = dhcp_cfg ?? {};
+	let dhcp = dhcp_effective(d);
+
+	if (sub != null) {
+		let start = sub.network + dhcp.start;
+		let end = start + dhcp.limit - 1;
+		dhcp.start_addr = int_to_ipv4(start);
+		dhcp.end_addr = int_to_ipv4(end);
+	}
+
+	return {
+		name: LAN,
+		title: '主网络',
+		zone: null,
+		proto: cfg.proto ?? null,
+		device: cfg.device ?? null,
+		ipaddr: sub?.cidr ?? null,
+		prefix: sub?.prefix ?? null,
+		up: rt ? rt.up === true : false,
+		editable: (cfg.proto ?? '') == 'static' && sub != null && (cfg.device ?? '') != '' && (cfg.device ?? '') != 'lo',
+		dhcp: {
+			enabled: d.ignore != '1',
+			start: dhcp.start,
+			limit: dhcp.limit,
+			leasetime: dhcp.leasetime,
+			start_addr: dhcp.start_addr ?? null,
+			end_addr: dhcp.end_addr ?? null
+		},
+		ssids: usage[LAN] ?? [],
+		bridge_members: bridge?.['bridge-members'] ?? []
+	};
+}
+
+function build_overview() {
+	let netCfg = read_config('network');
+	let dhcpCfg = read_config('dhcp');
+	let fwCfg = read_config('firewall');
+	let wirelessUsage = wifi_usage_by_network();
+	let zones = zone_of_network(fwCfg);
+	let rt = runtime_interfaces();
+	let devData = ubus_json('network.device status') ?? {};
+	let ifaces = interface_sections(netCfg);
+	let runtimeMap = rt.map ?? {};
+	let lanCfg = ifaces[LAN] ?? null;
+	let lan = lanCfg && lanCfg['.type'] == 'interface'
+		? build_lan_view(lanCfg, dhcpCfg[LAN] ?? null, runtimeMap[LAN] ?? null, wirelessUsage, devData['br-lan'] ?? devData[lanCfg.device] ?? null)
+		: null;
+
+	if (lan) {
+		lan.zone = zones[LAN] ?? null;
+		lan.runtime_ipv4 = [];
+
+		for (let a in (runtimeMap[LAN]?.['ipv4-address'] ?? []))
+			push(lan.runtime_ipv4, `${a.address}/${a.mask}`);
+	}
+
+	// Local networks: non-WAN interface sections. The first slice only edits
+	// the main LAN; other local networks remain read-only.
+	let local = [];
+	let wan = [];
+
+	for (let name in ifaces) {
+		let cfg = ifaces[name];
+		let zone = zones[name] ?? null;
+
+		if (name == 'loopback' || (cfg.device ?? '') == 'lo')
+			continue;
+
+		if (zone == 'wan') {
+			let s = interface_summary(name, cfg, runtimeMap[name] ?? null);
+
+			s.zone = zone;
+			push(wan, s);
+			continue;
+		}
+
+		if (name == LAN && lan != null) {
+			push(local, lan);
+			continue;
+		}
+
+		let other = interface_summary(name, cfg, runtimeMap[name] ?? null);
+		other.zone = zone;
+
+		let sub = cidr_of_lan(cfg, cfg.netmask);
+		other.title = name;
+		other.ipaddr = sub?.cidr ?? null;
+		other.prefix = sub?.prefix ?? null;
+		other.editable = false;
+		other.ssids = wirelessUsage[name] ?? [];
+
+		push(local, other);
+	}
+
+	// Ports: devices from netifd status, excluding WiFi and bridges.
+	let owner = {};
+	let bridgeOf = {};
+
+	for (let name in ifaces) {
+		let cfg = ifaces[name];
+		let dev = cfg.device;
+
+		if (type(dev) == 'string' && dev != '' && !owner[dev])
+			owner[dev] = name;
+
+		let ds = devData[dev];
+
+		if (ds?.['bridge-members']) {
+			for (let m in ds['bridge-members']) {
+				bridgeOf[m] = dev;
+				if (!owner[m])
+					owner[m] = name;
+			}
+		}
+	}
+
+	let portNames = [];
+
+	for (let n in devData)
+		push(portNames, n);
+
+	sort(portNames);
+
+	let ports = [];
+
+	for (let n in portNames) {
+		let d = devData[n];
+		let dt = d.devtype ?? null;
+
+		if (dt == 'loopback' || dt == 'wlan' || dt == 'bridge')
+			continue;
+
+		push(ports, {
+			name: n,
+			devtype: dt,
+			up: d.up === true,
+			carrier: d.carrier === true,
+			speed: d.speed ?? null,
+			owner: owner[n] ?? null,
+			bridge: bridgeOf[n] ?? null,
+			internal: n == 'eth0' && !owner[n]
+		});
+	}
+
+	return {
+		ok: true,
+		revision: config_revision(),
+		runtime_ok: rt.ok === true,
+		runtime_error: rt.ok ? null : rt.error,
+		lan: lan,
+		networks: local,
+		wan: wan,
+		ports: ports,
+		task: pending_summary()
+	};
+}
+
+// ---- Write validation / apply ------------------------------------------
+
+function validate_lan_change(netCfg, dhcpCfg, a, rtMap) {
+	let lan = netCfg[LAN];
+
+	if (!lan || lan['.type'] != 'interface')
+		return fail('unsupported', '找不到主网络接口 lan');
+
+	if ((lan.proto ?? '') != 'static')
+		return fail('unsupported', '当前版本只支持 static 协议的 lan 接口');
+
+	let current = cidr_of_lan(lan, lan.netmask);
+
+	if (current == null)
+		return fail('unsupported', '无法解析当前 LAN 地址');
+
+	let wanted = parse_cidr(a.ipaddr ?? '');
+
+	if (wanted == null)
+		return fail('invalid_ipaddr', 'LAN 地址必须是 IPv4 CIDR，例如 192.168.105.1/24');
+
+	if (wanted.prefix < 8 || wanted.prefix > 29)
+		return fail('invalid_prefix', 'LAN 前缀长度须在 8–29 之间');
+
+	if (!is_rfc1918_subnet(wanted))
+		return fail('invalid_subnet', 'LAN 子网必须位于 RFC1918 私有地址范围（10/8、172.16/12、192.168/16）');
+
+	if (wanted.address == wanted.network || wanted.address == wanted.broadcast)
+		return fail('invalid_ipaddr', 'LAN 地址不能是子网地址或广播地址');
+
+	let start = ipv4_to_int(a.dhcp_start ?? '');
+	let end = ipv4_to_int(a.dhcp_end ?? '');
+
+	if (start == null || end == null)
+		return fail('invalid_dhcp_range', 'DHCP 起始/结束地址必须是合法 IPv4 地址');
+
+	if (start > end)
+		return fail('invalid_dhcp_range', 'DHCP 起始地址不能大于结束地址');
+
+	if ((start & wanted.mask) != wanted.network || (end & wanted.mask) != wanted.network)
+		return fail('invalid_dhcp_range', 'DHCP 地址池必须完全位于新 LAN 子网内');
+
+	if (start == wanted.network || start == wanted.broadcast || end == wanted.broadcast)
+		return fail('invalid_dhcp_range', 'DHCP 地址池不能包含子网地址或广播地址');
+
+	if (start <= wanted.address && wanted.address <= end)
+		return fail('dhcp_range_conflict', 'DHCP 地址池不能包含路由器 LAN 地址');
+
+	let limit = end - start + 1;
+
+	if (limit > 4096)
+		return fail('dhcp_range_too_large', 'DHCP 地址池最多 4096 个地址');
+
+	if (!valid_leasetime(a.leasetime))
+		return fail('invalid_leasetime', 'DHCP 租期格式无效（如 12h、1d 或 infinite）');
+
+	// Conflict checks: other static interface subnets and runtime addresses.
+	let others = [];
+
+	for (let name in netCfg) {
+		let sec = netCfg[name];
+
+		if (name == LAN || sec['.type'] != 'interface')
+			continue;
+
+		for (let value in as_array(sec.ipaddr)) {
+			let sub = parse_cidr(value);
+
+			if (sub != null)
+				push(others, { name: name, sub: sub });
+		}
+	}
+
+	for (let o in others)
+		if (subnet_overlap(wanted, o.sub))
+			return fail('subnet_conflict', `新 LAN 子网与接口 ${o.name} 的地址 ${o.sub.cidr} 重叠`, { conflict: o.name });
+
+	for (let name in rtMap) {
+		if (name == LAN)
+			continue;
+
+		let list = rtMap[name]?.['ipv4-address'] ?? [];
+
+		for (let item in list) {
+			let sub = ipv4_range_of_status(item);
+
+			if (sub != null && subnet_overlap(wanted, sub))
+				return fail('subnet_conflict', `新 LAN 子网与接口 ${name} 的运行地址 ${sub.cidr} 重叠`, { conflict: name });
+		}
+	}
+
+	let startOffset = start - wanted.network;
+
+	if (startOffset <= 0)
+		return fail('invalid_dhcp_range', 'DHCP 起始地址不能是子网地址');
+
+	return {
+		ok: true,
+		current: current,
+		ipaddr: wanted.cidr,
+		address: wanted,
+		dhcp_start_offset: startOffset,
+		dhcp_limit: limit,
+		dhcp_start_ip: int_to_ipv4(start),
+		dhcp_end_ip: int_to_ipv4(end),
+		leasetime: a.leasetime
+	};
+}
+
+function apply_lan_uci(plan) {
+	let c = uci.cursor();
+
+	if (!c.load('network'))
+		die('无法读取 network 配置');
+
+	c.set('network', LAN, 'ipaddr', plan.ipaddr);
+	c.delete('network', LAN, 'netmask');
+
+	if (!c.commit('network'))
+		die('提交 network 配置失败');
+
+	if (!c.load('dhcp'))
+		die('无法读取 dhcp 配置');
+
+	c.set('dhcp', LAN, 'start', plan.dhcp_start_offset);
+	c.set('dhcp', LAN, 'limit', plan.dhcp_limit);
+	c.set('dhcp', LAN, 'leasetime', plan.leasetime);
+
+	if (!c.commit('dhcp'))
+		die('提交 dhcp 配置失败');
+}
+
+function add_lan_alias(cidr) {
+	let c = uci.cursor();
+
+	if (!c.load('network'))
+		die('无法读取 network 配置');
+
+	c.list_append('network', LAN, 'ipaddr', cidr);
+
+	if (!c.commit('network'))
+		die('提交临时 LAN 地址失败');
+}
+
+function reload_network_and_dhcp() {
+	run_cmd('/bin/ubus call network reload >/dev/null 2>&1');
+	run_cmd('/etc/init.d/dnsmasq reload >/dev/null 2>&1');
+	run_cmd('[ -x /etc/init.d/odhcpd ] && /etc/init.d/odhcpd reload >/dev/null 2>&1');
+	/* Dropbear may bind the interface's primary address when restarted by
+	 * netifd hotplug; re-bind it to the restored/new primary address. */
+	run_cmd('[ -x /etc/init.d/dropbear ] && /etc/init.d/dropbear restart >/dev/null 2>&1');
+}
+
+function verify_lan_runtime(sub) {
+	for (let i = 0; i < 12; i++) {
+		let st = ubus_json('network.interface.' + LAN + ' status');
+
+		if (st != null && st.up === true && find_ipv4_in_status(st, sub))
+			return true;
+
+		run_cmd('sleep 1');
+	}
+
+	return false;
+}
+
+function restore_own_files(beforeNetwork, beforeDhcp) {
+	try {
+		fs.writefile(NETWORK_FILE, beforeNetwork);
+		fs.writefile(DHCP_FILE, beforeDhcp);
+		reload_network_and_dhcp();
+	}
+	catch (e) {
+	}
+}
+
+function start_wait_script(id) {
+	/* Detach from rpcd: setsid + all descriptors redirected. */
+	run_cmd(`setsid ${TXN_WAIT} ${shell_quote(id)} </dev/null >/dev/null 2>&1 &`);
+}
+
+// ---- ubus methods -------------------------------------------------------
+
+const methods = {
+	/* Cheap status / pending confirmation summary (for page banner polling). */
+	status: {
+		args: {},
+		call: function(req) {
+			req.reply({
+				ok: true,
+				revision: config_revision(),
+				task: pending_summary()
+			});
+			return null;
+		}
+	},
+
+	/* Read-only network overview. No secrets are returned. */
+	overview: {
+		args: {},
+		call: function(req) {
+			try {
+				req.reply(build_overview());
+			}
+			catch (e) {
+				req.reply(fail('overview_failed', `${e}`));
+			}
+			return null;
+		}
+	},
+
+	/* Edit the main LAN IPv4 address / DHCP pool / lease.
+	 * The change is applied with a durable trial: old LAN IP is kept as a
+	 * temporary alias until confirm; timeout/reboot restores the snapshot. */
+	update_lan: {
+		args: {
+			base_revision: '',
+			ipaddr: '',
+			dhcp_start: '',
+			dhcp_end: '',
+			leasetime: '',
+			timeout: 0
+		},
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary();
+
+			if (task != null) {
+				req.reply(fail('busy', '已有网络配置任务正在执行', { task: task }));
+				return null;
+			}
+
+			let rev = config_revision();
+
+			if (a.base_revision != rev) {
+				req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev }));
+				return null;
+			}
+
+			let netCfg = read_config('network');
+			let dhcpCfg = read_config('dhcp');
+			let rt = runtime_interfaces();
+			let plan = validate_lan_change(netCfg, dhcpCfg, a, rt.map);
+
+			if (!plan.ok) {
+				req.reply(plan);
+				return null;
+			}
+
+			let current = plan.current;
+			let wanted = plan.address;
+			let currentDhcp = dhcp_effective(dhcpCfg[LAN] ?? null);
+
+			if (current.cidr == plan.ipaddr && currentDhcp.start == plan.dhcp_start_offset
+				&& currentDhcp.limit == plan.dhcp_limit && currentDhcp.leasetime == plan.leasetime) {
+				req.reply(fail('no_change', '配置没有变化'));
+				return null;
+			}
+
+			let rawNetwork = read_text(NETWORK_FILE);
+			let rawDhcp = read_text(DHCP_FILE);
+
+			if (rawNetwork == null || rawDhcp == null) {
+				req.reply(fail('config_unreadable', '无法读取 network/dhcp 配置'));
+				return null;
+			}
+
+			let timeout = timeout_from_arg(a.timeout);
+			let id = sprintf('%d', time());
+			let tmpDir = STATE_DIR + '/.pending.new';
+			let changedIp = wanted.cidr != current.cidr;
+			let deadline = time() + timeout;
+
+			try {
+				run_cmd('rm -rf ' + shell_quote(tmpDir) + ' && mkdir -p ' + shell_quote(tmpDir) + ' && chmod 700 ' + shell_quote(STATE_DIR) + ' ' + shell_quote(tmpDir));
+				fs.writefile(tmpDir + '/before.network', rawNetwork);
+				fs.writefile(tmpDir + '/before.dhcp', rawDhcp);
+				fs.writefile(tmpDir + '/id', id);
+
+				apply_lan_uci(plan);
+
+				let finalNetwork = read_text(NETWORK_FILE);
+				let finalDhcp = read_text(DHCP_FILE);
+
+				if (finalNetwork == null || finalDhcp == null)
+					die('无法保存修改后的最终快照');
+
+				fs.writefile(tmpDir + '/final.network', finalNetwork);
+				fs.writefile(tmpDir + '/final.dhcp', finalDhcp);
+
+				if (changedIp)
+					add_lan_alias(current.cidr);
+
+				fs.writefile(tmpDir + '/state', 'pending');
+				fs.writefile(tmpDir + '/deadline', sprintf('%d', deadline));
+				fs.writefile(tmpDir + '/timeout', sprintf('%d', timeout));
+				fs.writefile(tmpDir + '/needs_final', changedIp ? '1' : '0');
+				fs.writefile(tmpDir + '/old_host', int_to_ipv4(current.address));
+				fs.writefile(tmpDir + '/new_host', int_to_ipv4(wanted.address));
+				fs.writefile(tmpDir + '/old_cidr', current.cidr);
+				fs.writefile(tmpDir + '/new_cidr', wanted.cidr);
+
+				if (exists(PENDING_DIR))
+					die('已有的待确认事务目录未清理');
+
+				if (!fs.rename(tmpDir, PENDING_DIR))
+					die('无法保存待确认事务');
+
+				start_wait_script(id);
+				reload_network_and_dhcp();
+
+				let verified = verify_lan_runtime(wanted);
+
+				if (!verified) {
+					let rb = run_txn_helper('rollback', id);
+					req.reply(fail('apply_failed', 'LAN 运行状态验证失败，已回滚到修改前配置', {
+						rolled_back: index(rb, 'OK') >= 0,
+						revision: config_revision(),
+						expected: plan.ipaddr
+					}));
+					return null;
+				}
+
+				let still = pending_summary();
+
+				if (still == null || still.id != id || still.phase != 'pending_confirm') {
+					req.reply(fail('apply_failed', '试用期在验证期间已结束，配置已自动回滚',
+						{ rolled_back: true, revision: config_revision() }));
+					return null;
+				}
+
+				req.reply({
+					ok: true,
+					status: 'pending_confirm',
+					task: id,
+					timeout: timeout,
+					deadline: deadline,
+					needs_final: changedIp,
+					old_host: int_to_ipv4(current.address),
+					new_host: int_to_ipv4(wanted.address),
+					old_cidr: current.cidr,
+					new_cidr: plan.ipaddr,
+					dhcp: {
+						start: plan.dhcp_start_ip,
+						end: plan.dhcp_end_ip,
+						leasetime: plan.leasetime
+					},
+					revision: config_revision()
+				});
+			}
+			catch (e) {
+				run_cmd('rm -rf ' + shell_quote(tmpDir));
+				restore_own_files(rawNetwork, rawDhcp);
+
+				if (exists(PENDING_DIR))
+					run_cmd('rm -rf ' + shell_quote(PENDING_DIR));
+
+				req.reply(fail('apply_failed', `应用 LAN 配置失败并已恢复：${e}`,
+					{ rolled_back: true, revision: config_revision() }));
+			}
+
+			return null;
+		}
+	},
+
+	confirm: {
+		args: { task: '' },
+		call: function(req) {
+			let id = req.args.task;
+			let task = pending_summary();
+
+			if (task == null || task.id != id || task.phase != 'pending_confirm') {
+				req.reply(fail('task_not_found', '待确认任务不存在或已结束'));
+				return null;
+			}
+
+			if (task.deadline != null && time() > task.deadline) {
+				req.reply(fail('task_expired', '确认时间已过，配置正在自动回滚'));
+				return null;
+			}
+
+			let meta = {
+				needs_final: task.needs_final,
+				old_host: task.old_host,
+				new_host: task.new_host,
+				old_cidr: task.old_cidr,
+				new_cidr: task.new_cidr
+			};
+
+			let out = run_txn_helper('confirm', id);
+
+			if (index(out, 'OK') < 0) {
+				req.reply(fail('confirm_failed', trim(out) || '确认失败，请刷新后重试'));
+				return null;
+			}
+
+			req.reply({
+				ok: true,
+				status: 'confirmed',
+				task: id,
+				needs_final: meta.needs_final,
+				old_host: meta.old_host,
+				new_host: meta.new_host,
+				old_cidr: meta.old_cidr,
+				new_cidr: meta.new_cidr,
+				revision: config_revision()
+			});
+			return null;
+		}
+	},
+
+	rollback: {
+		args: { task: '' },
+		call: function(req) {
+			let id = req.args.task;
+			let task = pending_summary();
+
+			if (task == null || task.id != id || task.phase != 'pending_confirm') {
+				req.reply(fail('task_not_found', '待确认任务不存在或已结束'));
+				return null;
+			}
+
+			let out = run_txn_helper('rollback', id);
+
+			if (index(out, 'OK') < 0) {
+				req.reply(fail('rollback_failed', trim(out) || '回滚失败，请检查设备网络配置'));
+				return null;
+			}
+
+			req.reply({
+				ok: true,
+				status: 'rolled_back',
+				task: id,
+				revision: config_revision()
+			});
+			return null;
+		}
+	}
+};
+
+return { 'network.manager': methods };

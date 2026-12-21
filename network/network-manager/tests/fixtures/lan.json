@@ -1,0 +1,47 @@
+{
+  "network": {
+    "lan": { ".type": "interface", ".name": "lan", "device": "br-lan", "proto": "static", "ipaddr": "192.168.105.1/24", "ip6assign": "60" },
+    "loopback": { ".type": "interface", ".name": "loopback", "device": "lo", "proto": "static", "ipaddr": "127.0.0.1/8" },
+    "wan": { ".type": "interface", ".name": "wan", "device": "pon0", "proto": "dhcp" },
+    "wan6": { ".type": "interface", ".name": "wan6", "device": "pon0", "proto": "dhcpv6" },
+    "wan2": { ".type": "interface", ".name": "wan2", "device": "lan1", "proto": "dhcp" }
+  },
+  "dhcp": {
+    "dnsmasq": { ".type": "dnsmasq", ".name": "dnsmasq", "domain": "lan" },
+    "lan": { ".type": "dhcp", ".name": "lan", "interface": "lan", "ra": "server", "dhcpv4": "server" },
+    "wan": { ".type": "dhcp", ".name": "wan", "interface": "wan", "ignore": "1" }
+  },
+  "firewall": {
+    "zlan": { ".type": "zone", ".name": "zlan", "name": "lan", "network": "lan", "input": "ACCEPT", "forward": "ACCEPT" },
+    "zwan": { ".type": "zone", ".name": "zwan", "name": "wan", "network": [ "wan", "wan6", "wan2" ], "input": "REJECT", "forward": "DROP" }
+  },
+  "wireless": {
+    "radio0": { ".type": "wifi-device", ".name": "radio0" },
+    "default_radio0": { ".type": "wifi-iface", ".name": "default_radio0", "device": "radio0", "network": "lan", "ssid": "ImmortalWrt" },
+    "radio1": { ".type": "wifi-device", ".name": "radio1" },
+    "default_radio1": { ".type": "wifi-iface", ".name": "default_radio1", "device": "radio1", "network": "lan", "ssid": "ImmortalWrt" }
+  },
+  "dump": {
+    "interface": [
+      { "interface": "lan", "up": true, "proto": "static", "device": "br-lan", "l3_device": "br-lan", "ipv4-address": [ { "address": "192.168.105.1", "mask": 24 } ] },
+      { "interface": "loopback", "up": true, "proto": "static", "device": "lo", "l3_device": "lo" },
+      { "interface": "wan", "up": false, "proto": "dhcp", "device": "pon0" },
+      { "interface": "wan6", "up": false, "proto": "dhcpv6", "device": "pon0" },
+      { "interface": "wan2", "up": true, "proto": "dhcp", "device": "lan1", "l3_device": "lan1", "ipv4-address": [ { "address": "192.168.99.235", "mask": 24 } ], "route": [ { "target": "0.0.0.0", "mask": 0, "nexthop": "192.168.99.1" } ], "dns-server": [ "192.168.99.1" ] }
+    ]
+  },
+  "devices": {
+    "br-lan": { "devtype": "bridge", "up": true, "carrier": true, "speed": "1000F", "bridge-members": [ "lan2", "lan3", "lan4", "lan5", "lan6", "phy0-ap0", "phy1-ap0" ] },
+    "eth0": { "devtype": "ethernet", "up": true, "carrier": true, "speed": "10000F" },
+    "lan1": { "devtype": "dsa", "up": true, "carrier": true, "speed": "1000F" },
+    "lan2": { "devtype": "dsa", "up": true, "carrier": true, "speed": "1000F" },
+    "lan3": { "devtype": "dsa", "up": true, "carrier": false },
+    "lan4": { "devtype": "dsa", "up": true, "carrier": false },
+    "lan5": { "devtype": "ethernet", "up": true, "carrier": false, "speed": "10000F" },
+    "lan6": { "devtype": "ethernet", "up": true, "carrier": false, "speed": "2500F" },
+    "phy0-ap0": { "devtype": "wlan", "up": true, "carrier": true },
+    "phy1-ap0": { "devtype": "wlan", "up": true, "carrier": true },
+    "pon0": { "devtype": "ethernet", "up": true, "carrier": false },
+    "lo": { "devtype": "loopback", "up": true, "carrier": true }
+  }
+}
