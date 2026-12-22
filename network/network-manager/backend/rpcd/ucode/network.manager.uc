@@ -355,6 +355,17 @@ function pending_summary() {
 	};
 }
 
+function read_conflict() {
+	let raw = read_text(STATE_DIR + '/conflict');
+
+	if (raw == null || trim(raw) == '')
+		return null;
+
+	let parts = split(trim(raw), '|');
+
+	return { time: int(parts[0] ?? 0), phase: parts[1] ?? '', kind: parts[2] ?? '', target: parts[3] ?? '' };
+}
+
 function run_txn_helper(action, id) {
 	return run_cmd(TXN_HELPER + ' ' + action + ' ' + shell_quote(id) + ' 2>&1');
 }
@@ -900,7 +911,8 @@ function build_overview() {
 		firewall: { zones: zoneViews, redirects: fwRedirects, dmz: fwDmz },
 		reservations: dhcp_host_list(dhcpCfg),
 		leases: read_dhcp_leases(),
-		task: pending_summary()
+		task: pending_summary(),
+		conflict: read_conflict()
 	};
 }
 
@@ -1395,6 +1407,12 @@ function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, rawFire
 
 			if (finalFirewall != null)
 				fs.writefile(tmpDir + '/final.firewall', finalFirewall);
+
+			let expectedFirewall = rawFirewall != null ? finalFirewall : read_text(FIREWALL_FILE);
+			fs.writefile(tmpDir + '/expected.network', finalNetwork);
+			fs.writefile(tmpDir + '/expected.dhcp', finalDhcp);
+			if (expectedFirewall != null)
+				fs.writefile(tmpDir + '/expected.firewall', expectedFirewall);
 			fs.writefile(tmpDir + '/state', 'pending');
 			fs.writefile(tmpDir + '/deadline', sprintf('%d', deadline));
 			fs.writefile(tmpDir + '/timeout', sprintf('%d', timeout));
@@ -2282,6 +2300,14 @@ const methods = {
 				if (changedIp)
 					add_lan_alias(current.cidr);
 
+				let expectedNetwork = read_text(NETWORK_FILE);
+				let expectedFirewall = read_text(FIREWALL_FILE);
+				if (expectedNetwork == null)
+					die('无法读取验证后的 network 配置');
+				fs.writefile(tmpDir + '/expected.network', expectedNetwork);
+				fs.writefile(tmpDir + '/expected.dhcp', finalDhcp);
+				if (expectedFirewall != null)
+					fs.writefile(tmpDir + '/expected.firewall', expectedFirewall);
 				fs.writefile(tmpDir + '/state', 'pending');
 				fs.writefile(tmpDir + '/deadline', sprintf('%d', deadline));
 				fs.writefile(tmpDir + '/timeout', sprintf('%d', timeout));
@@ -2433,6 +2459,10 @@ const methods = {
 
 				fs.writefile(tmpDir + '/final.network', finalNetwork);
 				fs.writefile(tmpDir + '/final.dhcp', finalDhcp);
+				let expectedFirewall = read_text(FIREWALL_FILE);
+				fs.writefile(tmpDir + '/expected.network', finalNetwork);
+				fs.writefile(tmpDir + '/expected.dhcp', finalDhcp);
+				if (expectedFirewall != null) fs.writefile(tmpDir + '/expected.firewall', expectedFirewall);
 				fs.writefile(tmpDir + '/state', 'pending');
 				fs.writefile(tmpDir + '/deadline', sprintf('%d', deadline));
 				fs.writefile(tmpDir + '/timeout', sprintf('%d', timeout));
@@ -3079,6 +3109,14 @@ const methods = {
 				return d != null && d['.type'] == 'redirect' && d.dest_ip == plan.dest_ip && d.proto == 'all' && firewall_runtime_up();
 			};
 			return commit_dhcp_transaction(req, 'dmz', plan.enabled ? plan.dest_ip : 'off', rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, 'DMZ');
+		}
+	},
+
+	clear_conflict: {
+		args: {},
+		call: function(req) {
+			run_cmd('rm -f ' + shell_quote(STATE_DIR + '/conflict'));
+			req.reply({ ok: true });
 		}
 	},
 
