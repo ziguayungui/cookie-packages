@@ -312,5 +312,38 @@ ok(dn.ok == false && dn.code == 'apply_failed', '离线桩中有效自定义 DNS
 dn = invoke('save_dns', { base_revision: o.revision, mode: 'doh', doh_url: 'https://cloudflare-dns.com/dns-query', doh_bootstrap: '1.1.1.1' }).value;
 ok(dn.code == 'doh_unavailable', '未安装 DoH 组件时拒绝 DoH');
 
+printf('\n[port roles]\n');
+ok(find(o.ports, p => p.name == 'lan2').role == 'lan' && find(o.ports, p => p.name == 'lan1').role == 'wan', 'overview 返回端口角色');
+let pr = invoke('save_port_role', { port: 'lan2', base_revision: o.revision, role: 'lan' }).value;
+ok(pr.code == 'no_change', 'LAN 端口角色相同检测无变化');
+pr = invoke('save_port_role', { port: 'lan1', base_revision: o.revision, role: 'wan' }).value;
+ok(pr.code == 'no_change', 'WAN 端口角色相同检测无变化');
+pr = invoke('save_port_role', { port: 'lan2', base_revision: o.revision, role: 'weird' }).value;
+ok(pr.code == 'invalid_port_role', '拒绝非法端口角色');
+pr = invoke('save_port_role', { port: 'lan1', base_revision: o.revision, role: 'lan' }).value;
+ok(pr.code == 'port_used_by_interface', '拒绝切换被非自动接口占用的端口');
+pr = invoke('save_port_role', { port: 'lan2', base_revision: o.revision, role: 'wan' }).value;
+ok(pr.ok == false && pr.code == 'apply_failed', '离线桩中把 LAN 端口切换为 WAN 进入写路径后安全失败');
+pr = invoke('save_port_role', { port: 'lan2', base_revision: o.revision, role: 'unassigned' }).value;
+ok(pr.ok == false && pr.code == 'apply_failed', '离线桩中把 LAN 端口释放为未分配进入写路径后安全失败');
+pr = invoke('save_port_role', { port: 'missingport', base_revision: o.revision, role: 'wan' }).value;
+ok(pr.code == 'port_not_found', '拒绝不存在的端口');
+
+printf('\n[VLAN sub-interfaces]\n');
+let vl = invoke('save_vlan', { section: '', base_revision: o.revision, name: 'vlan7', ifname: 'lan2', vid: '20' }).value;
+ok(vl.code == 'port_in_bridge', 'VLAN 拒绝底层端口仍在网桥中');
+vl = invoke('save_vlan', { section: '', base_revision: o.revision, name: 'vlan7', ifname: 'lan7', vid: '0' }).value;
+ok(vl.code == 'invalid_vid', 'VLAN 拒绝非法 VID 0');
+vl = invoke('save_vlan', { section: '', base_revision: o.revision, name: 'vlan7', ifname: 'lan7', vid: '4095' }).value;
+ok(vl.code == 'invalid_vid', 'VLAN 拒绝 VID 4095');
+vl = invoke('save_vlan', { section: '', base_revision: o.revision, name: 'lan', ifname: 'lan7', vid: '20' }).value;
+ok(vl.code == 'vlan_name_exists', 'VLAN 拒绝与接口名冲突的设备名');
+vl = invoke('save_vlan', { section: '', base_revision: o.revision, name: 'vlan7', ifname: 'missingport', vid: '20' }).value;
+ok(vl.code == 'invalid_vlan_port', 'VLAN 拒绝不存在的物理端口');
+vl = invoke('save_vlan', { section: '', base_revision: o.revision, name: 'vlan7', ifname: 'lan7', vid: '20' }).value;
+ok(vl.ok == false && vl.code == 'apply_failed', '离线桩中有效 VLAN 创建进入写路径后安全失败');
+vl = invoke('delete_vlan', { section: 'missing', base_revision: o.revision }).value;
+ok(vl.code == 'vlan_not_found', '拒绝删除不存在的 VLAN');
+
 printf('\n结果：%d 通过，%d 失败\n', passes, fails);
 exit(fails == 0 ? 0 : 1);

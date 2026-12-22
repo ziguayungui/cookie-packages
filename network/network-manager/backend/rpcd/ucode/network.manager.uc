@@ -860,6 +860,25 @@ function build_overview() {
 		});
 	}
 
+	let vlans = [];
+
+	for (let vsec in netCfg) {
+		let v = netCfg[vsec];
+
+		if (v['.type'] != 'device' || v.type != '8021q' || type(v.name) != 'string')
+			continue;
+
+		let users = [];
+		for (let ni in ifaces)
+			if ((ifaces[ni].device ?? '') == v.name)
+				push(users, ni);
+
+		push(vlans, {
+			section: vsec, name: v.name, ifname: v.ifname ?? '', vid: v.vid != null ? int(v.vid) : null,
+			used_by: users, editable: true
+		});
+	}
+
 	let zoneViews = [];
 	let fwForwardings = [];
 
@@ -935,9 +954,26 @@ function build_overview() {
 	}
 
 	let portNames = [];
+	let portSeen = {};
 
-	for (let n in devData)
+	for (let n in devData) {
 		push(portNames, n);
+		portSeen[n] = true;
+	}
+
+	// netifd drops unreferenced DSA ports from network.device status after a
+	// port leaves a bridge; include them from sysfs so they can be re-assigned.
+	let sysNames = [];
+	try { sysNames = fs.lsdir('/sys/class/net') ?? []; } catch (e) {}
+	for (let n in sysNames) {
+		if (portSeen[n] || n == 'lo' || n == 'eth0' || match(n, /^(lan|wan|pon|eth|sfp)[0-9]+$/) == null)
+			continue;
+		let isBridge = false;
+		for (let b in bridges) if (b.name == n) isBridge = true;
+		if (isBridge) continue;
+		push(portNames, n);
+		portSeen[n] = true;
+	}
 
 	sort(portNames);
 
@@ -945,19 +981,23 @@ function build_overview() {
 
 	for (let n in portNames) {
 		let d = devData[n];
-		let dt = d.devtype ?? null;
+		let dt = d != null ? (d.devtype ?? null) : null;
 
 		if (dt == 'loopback' || dt == 'wlan' || dt == 'bridge')
 			continue;
 
+		let missing = d == null;
+		let carrier = missing ? read_text('/sys/class/net/' + n + '/carrier') == '1' : d.carrier === true;
+
 		push(ports, {
 			name: n,
-			devtype: dt,
-			up: d.up === true,
-			carrier: d.carrier === true,
-			speed: d.speed ?? null,
+			devtype: missing ? 'unknown' : dt,
+			up: missing ? true : d.up === true,
+			carrier: carrier,
+			speed: missing ? null : (d.speed ?? null),
 			owner: owner[n] ?? null,
 			bridge: bridgeOf[n] ?? null,
+			role: owner[n] == null ? 'unassigned' : (zones[owner[n]] ?? '') == 'wan' ? 'wan' : (zones[owner[n]] ?? '') == 'lan' ? 'lan' : 'other',
 			internal: n == 'eth0' && !owner[n]
 		});
 	}
@@ -972,6 +1012,7 @@ function build_overview() {
 		wan: wan,
 		ports: ports,
 		bridges: bridges,
+		vlans: vlans,
 		zones: zoneViews,
 		firewall: { zones: zoneViews, redirects: fwRedirects, dmz: fwDmz },
 		dns: get_dns_state(dhcpCfg, read_config('https-dns-proxy')),
@@ -1697,6 +1738,18 @@ function validate_bridge_change(a, netCfg, devData, section) {
 	};
 }
 
+function vlan_device_names(netCfg) {
+	let map = {};
+
+	for (let k in netCfg) {
+		let sec = netCfg[k];
+		if (sec['.type'] == 'device' && sec.type == '8021q' && type(sec.name) == 'string' && sec.name != '')
+			map[sec.name] = { section: k, cfg: sec };
+	}
+
+	return map;
+}
+
 function validate_local_network_change(a, netCfg, dhcpCfg, rtMap, zones, zoneMap, section) {
 	let existing = null;
 	let name = '';
@@ -1729,9 +1782,10 @@ function validate_local_network_change(a, netCfg, dhcpCfg, rtMap, zones, zoneMap
 
 	let device = trim(`${a.device ?? ''}`);
 	let bridges = bridge_names(netCfg);
+	let vlanDevs = vlan_device_names(netCfg);
 
-	if (device == '' || bridges[device] == null)
-		return fail('invalid_device', '请选择一个已存在的网桥作为接口设备（可先在“网桥与端口”创建）');
+	if (device == '' || (bridges[device] == null && vlanDevs[device] == null))
+		return fail('invalid_device', '请选择一个已存在的网桥或 VLAN 设备作为接口设备（可先在“网桥与端口”创建）');
 
 	for (let k in netCfg) {
 		if (k != section && netCfg[k]['.type'] == 'interface' && (netCfg[k].device ?? '') == device)
@@ -2343,6 +2397,229 @@ function apply_dns_choice(plan) {
 	}
 
 	if (!c.commit('dhcp')) die('提交 dhcp 配置失败');
+}
+
+function port_role_plan(a, netCfg, fwCfg, port, targetRole, zoneMap) {
+	if (targetRole != 'lan' && targetRole != 'wan' && targetRole != 'unassigned')
+		return fail('invalid_port_role', '端口角色必须是 lan、wan 或 unassigned');
+
+	if (port == '' || match(port, /^[a-zA-Z0-9_.-]+$/) == null)
+		return fail('invalid_port', '端口名称无效');
+
+	let ownerIfaces = [];
+	let bridgesWith = [];
+	let lane = as_array(netCfg[LAN]?.device ?? '')[0] ?? null;
+
+	for (let k in netCfg) {
+		let sec = netCfg[k];
+
+		if (sec['.type'] == 'interface' && (sec.device ?? '') == port)
+			push(ownerIfaces, { name: k, cfg: sec });
+
+		if (sec['.type'] == 'device' && sec.type == 'bridge' && index(as_array(sec.ports), port) >= 0)
+			push(bridgesWith, { section: k, cfg: sec });
+	}
+
+	if (length(ownerIfaces) == 0 && length(bridgesWith) == 0 && fs.stat('/sys/class/net/' + port) == null)
+		return fail('port_not_found', `找不到物理端口 ${port}`);
+
+	let curRole = 'unassigned';
+
+	for (let oi in ownerIfaces) {
+		let z = zoneMap[oi.name] ?? '';
+		if (z == 'wan') curRole = 'wan';
+		else if (z == 'lan') curRole = 'lan';
+		else if (curRole == 'unassigned') curRole = 'other';
+	}
+
+	for (let b in bridgesWith) {
+		for (let ni in netCfg) {
+			if (netCfg[ni]['.type'] == 'interface' && (netCfg[ni].device ?? '') == b.cfg.name) {
+				let z = zoneMap[ni] ?? '';
+				if (z == 'wan') curRole = 'wan';
+				else if (z == 'lan') curRole = 'lan';
+				else if (curRole == 'unassigned') curRole = 'other';
+			}
+		}
+	}
+
+	if (curRole == targetRole)
+		return { ok: true, no_change: true, port: port, role: targetRole };
+
+	let deleteIfaces = [];
+	for (let oi in ownerIfaces) {
+		if (oi.cfg.nm_auto_role == '1')
+			push(deleteIfaces, oi.name);
+		else
+			return fail('port_used_by_interface', `端口 ${port} 被接口 ${oi.name} 直接使用，不能直接切换角色`, { owner: oi.name });
+	}
+
+	for (let b in bridgesWith) {
+		if (length(as_array(b.cfg.ports)) <= 1)
+			return fail('last_bridge_port', `端口 ${port} 是网桥 ${b.cfg.name ?? b.section} 的最后一个配置端口`, { bridge: b.cfg.name ?? b.section });
+	}
+
+	let targetBridge = null;
+	let lanBridgeName = lane;
+
+	if (targetRole == 'lan') {
+		for (let k in netCfg) {
+			let sec = netCfg[k];
+			if (sec['.type'] == 'device' && sec.type == 'bridge' && sec.name == lane) {
+				targetBridge = { section: k, cfg: sec };
+				break;
+			}
+		}
+		if (targetBridge == null)
+			return fail('lan_bridge_missing', '找不到主网络使用的网桥设备');
+	}
+
+	let createIface = null;
+	let wanZoneSec = null;
+
+	if (targetRole == 'wan') {
+		for (let k in fwCfg)
+			if (fwCfg[k]['.type'] == 'zone' && fwCfg[k].name == 'wan')
+				wanZoneSec = k;
+
+		if (wanZoneSec == null)
+			return fail('wan_zone_missing', '找不到 wan 防火墙区域');
+
+		createIface = `nmw_${port}`;
+
+		if (netCfg[createIface] != null)
+			return fail('interface_name_conflict', `自动 WAN 接口名 ${createIface} 已存在`, { name: createIface });
+	}
+
+	return {
+		ok: true, no_change: false, port: port, role: targetRole,
+		remove_bridges: bridgesWith, add_bridge: targetBridge,
+		delete_ifaces: deleteIfaces, create_iface: createIface,
+		lan_bridge_name: lanBridgeName
+	};
+}
+
+function apply_port_role(plan) {
+	let c = uci.cursor();
+	if (!c.load('network')) die('无法读取 network 配置');
+
+	for (let b in plan.remove_bridges)
+		c.list_remove('network', b.section, 'ports', plan.port);
+
+	if (plan.add_bridge != null)
+		c.list_append('network', plan.add_bridge.section, 'ports', plan.port);
+
+	for (let n in plan.delete_ifaces)
+		c.delete('network', n);
+
+	if (plan.create_iface != null) {
+		c.set('network', plan.create_iface, 'interface');
+		c.set('network', plan.create_iface, 'proto', 'dhcp');
+		c.set('network', plan.create_iface, 'device', plan.port);
+		c.set('network', plan.create_iface, 'nm_auto_role', '1');
+		c.set('network', plan.create_iface, 'metric', '30');
+	}
+
+	if (!c.commit('network')) die('提交 network 配置失败');
+
+	if (length(plan.delete_ifaces) > 0 || plan.create_iface != null) {
+		let fwCfg = read_config('firewall');
+		let f = uci.cursor();
+		if (!f.load('firewall')) die('无法读取 firewall 配置');
+
+		for (let k in fwCfg) {
+			let sec = fwCfg[k];
+			if (sec['.type'] != 'zone') continue;
+
+			let changed = false;
+			for (let n in plan.delete_ifaces) {
+				if (index(as_array(sec.network), n) >= 0) {
+					f.list_remove('firewall', k, 'network', n);
+					changed = true;
+				}
+			}
+
+			if (plan.create_iface != null && sec.name == 'wan' && index(as_array(sec.network), plan.create_iface) < 0) {
+				f.list_append('firewall', k, 'network', plan.create_iface);
+				changed = true;
+			}
+
+			if (changed && !f.commit('firewall')) die('提交 firewall 配置失败');
+		}
+	}
+}
+
+function validate_vlan_change(a, netCfg, section) {
+	let existing = section != '' ? netCfg[section] : null;
+
+	if (section != '' && (!existing || existing['.type'] != 'device' || existing.type != '8021q'))
+		return fail('vlan_not_found', 'VLAN 子接口不存在');
+
+	let name = existing != null ? (existing.name ?? '') : trim(`${a.name ?? ''}`);
+
+	if (existing != null && a.name != null && a.name != '' && a.name != name)
+		return fail('vlan_rename_not_supported', 'VLAN 子接口名称创建后不可修改');
+
+	if (match(name, /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$/) == null)
+		return fail('invalid_vlan_name', 'VLAN 设备名须为 1–15 个字母/数字/点/横线/下划线');
+
+	for (let k in netCfg)
+		if (k != section && (netCfg[k]['name'] ?? k) == name)
+			return fail('vlan_name_exists', `设备或接口名 ${name} 已存在`);
+
+	let ifname = trim(`${a.ifname ?? ''}`);
+	if (ifname == '' || ifname == 'eth0' || ifname == 'lo')
+		return fail('invalid_vlan_port', '请选择底层物理端口');
+
+	let devData = ubus_json('network.device status') ?? {};
+	let d = devData[ifname];
+	if (d == null) {
+		if (fs.stat('/sys/class/net/' + ifname) == null)
+			return fail('invalid_vlan_port', `端口 ${ifname} 不是可用的物理/以太端口`);
+	}
+	else if (d.devtype != 'dsa' && d.devtype != 'ethernet') {
+		return fail('invalid_vlan_port', `端口 ${ifname} 不是可用的物理/以太端口`);
+	}
+
+	for (let k in netCfg) {
+		let sec = netCfg[k];
+		if (sec['.type'] == 'device' && sec.type == 'bridge' && index(as_array(sec.ports), ifname) >= 0)
+			return fail('port_in_bridge', `端口 ${ifname} 仍属于网桥 ${sec.name ?? k}；请先把端口角色设为未分配`);
+		if (sec['.type'] == 'interface' && (sec.device ?? '') == ifname)
+			return fail('port_used_by_interface', `端口 ${ifname} 被接口 ${k} 直接使用`);
+	}
+
+	let vidStr = trim(`${a.vid ?? ''}`);
+	if (match(vidStr, /^[0-9]{1,4}$/) == null || int(vidStr) < 1 || int(vidStr) > 4094)
+		return fail('invalid_vid', 'VLAN ID 必须是 1–4094 的整数');
+
+	let vid = int(vidStr);
+	let noChange = existing != null && (existing.ifname ?? '') == ifname && (existing.vid != null && int(existing.vid) == vid);
+
+	return { ok: true, section: section, name: name, ifname: ifname, vid: vid, no_change: noChange };
+}
+
+function apply_vlan(plan, creating) {
+	let c = uci.cursor();
+	if (!c.load('network')) die('无法读取 network 配置');
+	let sid = plan.section;
+
+	if (creating) {
+		let seq = 0;
+		sid = null;
+		while (sid == null) {
+			let cand = sprintf('nmvlan_%d_%d', time(), ++seq);
+			if (c.get_all('network', cand) == null) sid = cand;
+		}
+		c.set('network', sid, 'device');
+	}
+
+	c.set('network', sid, 'type', '8021q');
+	c.set('network', sid, 'name', plan.name);
+	c.set('network', sid, 'ifname', plan.ifname);
+	c.set('network', sid, 'vid', `${plan.vid}`);
+
+	if (!c.commit('network')) die('提交 network 配置失败');
 }
 
 const methods = {
@@ -3301,6 +3578,92 @@ const methods = {
 				return d != null && d['.type'] == 'redirect' && d.dest_ip == plan.dest_ip && d.proto == 'all' && firewall_runtime_up();
 			};
 			return commit_dhcp_transaction(req, 'dmz', plan.enabled ? plan.dest_ip : 'off', rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, 'DMZ');
+		}
+	},
+
+	save_vlan: {
+		args: { section: '', base_revision: '', name: '', ifname: '', vid: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary(); if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision(); if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+			let netCfg = read_config('network');
+			let plan = validate_vlan_change(a, netCfg, a.section ?? '');
+			if (!plan.ok) { req.reply(plan); return null; }
+			if (plan.no_change) { req.reply(fail('no_change', 'VLAN 配置没有变化')); return null; }
+			let rawNetwork = read_text(NETWORK_FILE); let rawDhcp = read_text(DHCP_FILE);
+			if (rawNetwork == null || rawDhcp == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp 配置')); return null; }
+			let creating = (a.section ?? '') == '';
+			let applyFn = function() { apply_vlan(plan, creating); };
+			let verifyFn = function() {
+				let got = null;
+				for (let k in read_config('network')) {
+					let sec = read_config('network')[k];
+					if (sec['.type'] == 'device' && sec.type == '8021q' && sec.name == plan.name) got = sec;
+				}
+				return got != null && (got.ifname ?? '') == plan.ifname && int(got.vid ?? 0) == plan.vid;
+			};
+			return commit_dhcp_transaction(req, 'vlan', plan.name, rawNetwork, rawDhcp, null, applyFn, verifyFn, 'VLAN 子接口');
+		}
+	},
+
+	delete_vlan: {
+		args: { section: '', base_revision: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary(); if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision(); if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+			let netCfg = read_config('network'); let sec = netCfg[a.section ?? ''];
+			if (!sec || sec['.type'] != 'device' || sec.type != '8021q') { req.reply(fail('vlan_not_found', 'VLAN 子接口不存在')); return null; }
+			for (let k in netCfg)
+				if (netCfg[k]['.type'] == 'interface' && (netCfg[k].device ?? '') == sec.name)
+					{ req.reply(fail('vlan_in_use', `VLAN ${sec.name} 仍被接口 ${k} 使用`, { iface: k })); return null; }
+			let rawNetwork = read_text(NETWORK_FILE); let rawDhcp = read_text(DHCP_FILE);
+			if (rawNetwork == null || rawDhcp == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp 配置')); return null; }
+			let sid = a.section;
+			let applyFn = function() {
+				let c = uci.cursor(); if (!c.load('network')) die('无法读取 network 配置');
+				c.delete('network', sid); if (!c.commit('network')) die('提交 network 配置失败');
+			};
+			let verifyFn = function() { return read_config('network')[sid] == null; };
+			return commit_dhcp_transaction(req, 'vlan', sec.name ?? sid, rawNetwork, rawDhcp, null, applyFn, verifyFn, 'VLAN 子接口');
+		}
+	},
+
+	save_port_role: {
+		args: { port: '', base_revision: '', role: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary(); if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision(); if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+			let netCfg = read_config('network'); let fwCfg = read_config('firewall');
+			let zoneMap = zone_of_network(fwCfg);
+			let plan = port_role_plan(a, netCfg, fwCfg, a.port ?? '', a.role ?? '', zoneMap);
+			if (!plan.ok) { req.reply(plan); return null; }
+			if (plan.no_change) { req.reply(fail('no_change', '端口角色没有变化')); return null; }
+			let rawNetwork = read_text(NETWORK_FILE); let rawDhcp = read_text(DHCP_FILE); let rawFirewall = read_text(FIREWALL_FILE);
+			if (rawNetwork == null || rawDhcp == null || rawFirewall == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp/firewall 配置')); return null; }
+			let applyFn = function() { apply_port_role(plan); };
+			let verifyFn = function() {
+				let nc = read_config('network'); let fc = read_config('firewall'); let zm = zone_of_network(fc);
+				let port = plan.port;
+				let bridgeHit = false;
+
+				for (let k in nc)
+					if (nc[k]['.type'] == 'device' && nc[k].type == 'bridge' && index(as_array(nc[k].ports), port) >= 0)
+						bridgeHit = true;
+
+				let directOwner = null;
+				for (let k in nc)
+					if (nc[k]['.type'] == 'interface' && (nc[k].device ?? '') == port)
+						directOwner = k;
+
+				if (plan.role == 'lan') return bridgeHit && directOwner == null;
+				if (plan.role == 'wan') return !bridgeHit && nc[plan.create_iface] != null
+					&& (nc[plan.create_iface].device ?? '') == port && (zm[plan.create_iface] ?? '') == 'wan' && firewall_runtime_up();
+				return !bridgeHit && directOwner == null && firewall_runtime_up();
+			};
+			return commit_dhcp_transaction(req, 'port_role', `${plan.port}->${plan.role}`, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, '端口角色');
 		}
 	},
 
