@@ -784,12 +784,55 @@ function build_overview() {
 	}
 
 	let zoneViews = [];
+	let fwForwardings = [];
+
+	for (let fk in fwCfg) {
+		let f = fwCfg[fk];
+
+		if (f['.type'] == 'forwarding')
+			push(fwForwardings, { section: fk, src: f.src ?? null, dest: f.dest ?? null });
+	}
 
 	for (let zk in fwCfg) {
 		let z = fwCfg[zk];
 
-		if (z['.type'] == 'zone' && type(z.name) == 'string')
-			push(zoneViews, { section: zk, name: z.name, networks: as_array(z.network) });
+		if (z['.type'] == 'zone' && type(z.name) == 'string') {
+			let allowWan = z.name == 'wan';
+
+			for (let f in fwForwardings)
+				if (f.src == z.name && f.dest == 'wan')
+					allowWan = true;
+
+			push(zoneViews, {
+				section: zk, name: z.name, networks: as_array(z.network),
+				input: z.input ?? 'REJECT', output: z.output ?? 'ACCEPT', forward: z.forward ?? 'REJECT',
+				masq: z.masq == '1' || z.masq === true,
+				mtu_fix: z.mtu_fix == '1' || z.mtu_fix === true,
+				allow_wan: allowWan
+			});
+		}
+	}
+
+	let fwRedirects = [];
+	let fwDmz = { enabled: false, dest_ip: '', section: null };
+
+	for (let rk in fwCfg) {
+		let r = fwCfg[rk];
+
+		if (r['.type'] != 'redirect')
+			continue;
+
+		if (rk == 'nm_dmz') {
+			fwDmz = { enabled: r.enabled != '0', dest_ip: r.dest_ip ?? '', section: rk };
+			continue;
+		}
+
+		push(fwRedirects, {
+			section: rk, name: r.name ?? '', proto: r.proto ?? 'tcp',
+			src: r.src ?? 'wan', dest: r.dest ?? 'lan',
+			src_dport: r.src_dport ?? '', dest_port: r.dest_port ?? '',
+			dest_ip: r.dest_ip ?? '', enabled: r.enabled != '0'
+		});
 	}
 
 	// Ports: devices from netifd status, excluding WiFi and bridges.
@@ -853,6 +896,7 @@ function build_overview() {
 		ports: ports,
 		bridges: bridges,
 		zones: zoneViews,
+		firewall: { zones: zoneViews, redirects: fwRedirects, dmz: fwDmz },
 		reservations: dhcp_host_list(dhcpCfg),
 		leases: read_dhcp_leases(),
 		task: pending_summary()
@@ -1016,6 +1060,7 @@ function add_lan_alias(cidr) {
 function reload_network_and_dhcp() {
 	run_cmd('/bin/ubus call network reload >/dev/null 2>&1');
 	run_cmd('/etc/init.d/dnsmasq reload >/dev/null 2>&1');
+	run_cmd('[ -x /etc/init.d/firewall ] && /etc/init.d/firewall reload >/dev/null 2>&1');
 	run_cmd('[ -x /etc/init.d/odhcpd ] && /etc/init.d/odhcpd reload >/dev/null 2>&1');
 	/* Dropbear may bind the interface's primary address when restarted by
 	 * netifd hotplug; re-bind it to the restored/new primary address. */
@@ -1794,6 +1839,299 @@ function apply_local_network_uci(plan, creating) {
 		die('提交 dhcp 配置失败');
 
 	apply_zone_membership(plan.name, plan.zone);
+}
+
+function firewall_runtime_up() {
+	let out = run_cmd("nft list tables 2>/dev/null | grep -q 'inet fw4' && echo nm_fw4_up");
+	return index(out, 'nm_fw4_up') >= 0;
+}
+
+function validate_zone_change(a, netCfg, fwCfg, section) {
+	let existing = section != '' ? fwCfg[section] : null;
+
+	if (section != '' && (!existing || existing['.type'] != 'zone'))
+		return fail('zone_not_found', '防火墙区域不存在');
+
+	let name = existing != null ? (existing.name ?? '') : trim(`${a.name ?? ''}`);
+
+	if (existing != null && a.name != null && a.name != '' && a.name != name)
+		return fail('zone_rename_not_supported', '不支持修改已有防火墙区域名称');
+
+	if (name == '' || match(name, /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,15}$/) == null)
+		return fail('invalid_zone_name', '区域名称须为 1–16 个字母/数字/点/横线/下划线');
+
+	for (let k in fwCfg)
+		if (k != section && fwCfg[k]['.type'] == 'zone' && fwCfg[k].name == name)
+			return fail('zone_name_exists', `防火墙区域 ${name} 已存在`);
+
+	let input = (a.input ?? '');
+	let output = (a.output ?? '');
+	let forward = (a.forward ?? '');
+
+	for (let p in [ input, output, forward ])
+		if (p != 'ACCEPT' && p != 'REJECT' && p != 'DROP')
+			return fail('invalid_zone_policy', '区域策略必须是 ACCEPT / REJECT / DROP');
+
+	let networks = parse_name_list(a.networks ?? '');
+
+	for (let n in networks) {
+		if (netCfg[n] == null || netCfg[n]['.type'] != 'interface')
+			return fail('zone_network_missing', `接口 ${n} 不存在`, { network: n });
+
+		for (let k in fwCfg) {
+			if (k == section || fwCfg[k]['.type'] != 'zone')
+				continue;
+
+			if (index(as_array(fwCfg[k].network), n) >= 0)
+				return fail('network_in_other_zone', `接口 ${n} 已属于区域 ${fwCfg[k].name}`, { network: n, zone: fwCfg[k].name });
+		}
+	}
+
+	let allowWan = a.allow_wan == '1' || a.allow_wan === true || a.allow_wan == 'true';
+	let masq = a.masq == '1' || a.masq === true || a.masq == 'true';
+	let mtuFix = a.mtu_fix == '1' || a.mtu_fix === true || a.mtu_fix == 'true';
+
+	if (name == 'wan')
+		allowWan = true;
+
+	let noChange = existing != null && join('\n', as_array(existing.network)) == join('\n', networks)
+		&& (existing.input ?? 'REJECT') == input && (existing.output ?? 'ACCEPT') == output
+		&& (existing.forward ?? 'REJECT') == forward
+		&& (existing.masq == '1' || existing.masq === true) == masq
+		&& (existing.mtu_fix == '1' || existing.mtu_fix === true) == mtuFix;
+
+	if (existing != null) {
+		let hasForward = false;
+
+		for (let k in fwCfg)
+			if (fwCfg[k]['.type'] == 'forwarding' && fwCfg[k].src == name && fwCfg[k].dest == 'wan')
+				hasForward = true;
+
+		if (hasForward != allowWan)
+			noChange = false;
+	}
+
+	return {
+		ok: true, section: section, name: name, networks: networks,
+		input: input, output: output, forward: forward,
+		allow_wan: allowWan, masq: masq, mtu_fix: mtuFix,
+		no_change: noChange
+	};
+}
+
+function apply_firewall_zone(plan, fwCfg, creating) {
+	let fc = uci.cursor();
+
+	if (!fc.load('firewall'))
+		die('无法读取 firewall 配置');
+
+	let sid = plan.section;
+	let newForward = null;
+
+	if (creating) {
+		let seq = 0;
+		sid = null;
+		while (sid == null) {
+			let cand = sprintf('nmzone_%d_%d', time(), ++seq);
+			if (fc.get_all('firewall', cand) == null) sid = cand;
+		}
+		fc.set('firewall', sid, 'zone');
+	}
+
+	fc.set('firewall', sid, 'name', plan.name);
+	fc.set('firewall', sid, 'input', plan.input);
+	fc.set('firewall', sid, 'output', plan.output);
+	fc.set('firewall', sid, 'forward', plan.forward);
+	fc.delete('firewall', sid, 'network');
+	for (let n in plan.networks)
+		fc.list_append('firewall', sid, 'network', n);
+	if (plan.masq) fc.set('firewall', sid, 'masq', '1'); else fc.delete('firewall', sid, 'masq');
+	if (plan.mtu_fix) fc.set('firewall', sid, 'mtu_fix', '1'); else fc.delete('firewall', sid, 'mtu_fix');
+
+	if (plan.name != 'wan') {
+		let found = false;
+
+		for (let k in fwCfg) {
+			if (fwCfg[k]['.type'] != 'forwarding' || fwCfg[k].src != plan.name || fwCfg[k].dest != 'wan')
+				continue;
+
+			found = true;
+
+			if (!plan.allow_wan && k != newForward)
+				fc.delete('firewall', k);
+		}
+
+		if (plan.allow_wan && !found) {
+			let seq = 0;
+			newForward = null;
+			while (newForward == null) {
+				let cand = sprintf('nmforward_%d_%d', time(), ++seq);
+				if (fc.get_all('firewall', cand) == null) newForward = cand;
+			}
+			fc.set('firewall', newForward, 'forwarding');
+			fc.set('firewall', newForward, 'src', plan.name);
+			fc.set('firewall', newForward, 'dest', 'wan');
+		}
+	}
+
+	if (!fc.commit('firewall'))
+		die('提交 firewall 配置失败');
+}
+
+function make_zone_lookup(fwCfg) {
+	let names = {};
+
+	for (let k in fwCfg)
+		if (fwCfg[k]['.type'] == 'zone' && type(fwCfg[k].name) == 'string')
+			names[fwCfg[k].name] = k;
+
+	return names;
+}
+
+function port_spec_valid(s) {
+	let parts = split(`${s ?? ''}`, '-');
+
+	if (length(parts) == 1) {
+		let n = parts[0];
+		return match(n, /^[0-9]{1,5}$/) != null && int(n) >= 1 && int(n) <= 65535;
+	}
+
+	if (length(parts) == 2) {
+		for (let p in parts)
+			if (match(p, /^[0-9]{1,5}$/) == null || int(p) < 1 || int(p) > 65535)
+				return false;
+		return int(parts[0]) <= int(parts[1]);
+	}
+
+	return false;
+}
+
+function validate_redirect_change(a, netCfg, fwCfg, section) {
+	let existing = section != '' ? fwCfg[section] : null;
+
+	if (section != '' && (!existing || existing['.type'] != 'redirect' || section == 'nm_dmz'))
+		return fail('redirect_not_found', '端口转发规则不存在');
+
+	let zones = make_zone_lookup(fwCfg);
+
+	if (zones.wan == null || zones.lan == null)
+		return fail('unsupported', '需要同时存在 wan 和 lan 防火墙区域');
+
+	let name = trim(`${a.name ?? ''}`);
+
+	if (name == '' || length(name) > 64)
+		return fail('invalid_redirect_name', '规则名称不能为空且不超过 64 字节');
+
+	for (let i = 0; i < length(name); i++) {
+		let c = ord(name, i);
+		if (c < 32 || c == 127)
+			return fail('invalid_redirect_name', '规则名称不能包含控制字符');
+	}
+
+	let proto = `${a.proto ?? 'tcp'}`;
+
+	if (proto == 'both') proto = 'tcp udp';
+
+	if (proto != 'tcp' && proto != 'udp' && proto != 'tcp udp')
+		return fail('invalid_redirect_proto', '协议必须是 tcp、udp 或两者');
+
+	let ext = `${a.ext_port ?? ''}`;
+	let destPort = `${a.dest_port ?? ''}`;
+
+	if (!port_spec_valid(ext))
+		return fail('invalid_external_port', '外部端口必须是 1–65535 的单端口或起止范围');
+
+	if (destPort == '')
+		destPort = ext;
+
+	if (!port_spec_valid(destPort))
+		return fail('invalid_dest_port', '内部端口必须是 1–65535 的单端口或起止范围');
+
+	let ip = ipv4_to_int(a.dest_ip ?? '');
+	let lan = netCfg.lan;
+	let sub = lan ? cidr_of_lan(lan, lan.netmask) : null;
+
+	if (ip == null || sub == null || (ip & sub.mask) != sub.network
+		|| ip == sub.network || ip == sub.broadcast || ip == sub.address)
+		return fail('invalid_dest_ip', '内部 IP 必须是 LAN 子网内的一个主机地址');
+
+	let enabled = a.enabled == '1' || a.enabled === true || a.enabled == 'true';
+
+	let noChange = existing != null && (existing.name ?? '') == name && (existing.proto ?? 'tcp') == proto
+		&& (existing.src_dport ?? '') == ext && (existing.dest_port ?? '') == destPort
+		&& (existing.dest_ip ?? '') == int_to_ipv4(ip) && (existing.enabled != '0') == enabled;
+
+	return {
+		ok: true, section: section, name: name, proto: proto, ext_port: ext,
+		dest_port: destPort, dest_ip: int_to_ipv4(ip), enabled: enabled, no_change: noChange
+	};
+}
+
+function apply_redirect(plan, creating) {
+	let c = uci.cursor();
+	if (!c.load('firewall')) die('无法读取 firewall 配置');
+
+	let sid = plan.section;
+
+	if (creating) {
+		let seq = 0;
+		sid = null;
+		while (sid == null) {
+			let cand = sprintf('nmport_%d_%d', time(), ++seq);
+			if (c.get_all('firewall', cand) == null) sid = cand;
+		}
+		c.set('firewall', sid, 'redirect');
+	}
+
+	c.set('firewall', sid, 'name', plan.name);
+	c.set('firewall', sid, 'src', 'wan');
+	c.set('firewall', sid, 'dest', 'lan');
+	c.set('firewall', sid, 'target', 'DNAT');
+	c.set('firewall', sid, 'proto', plan.proto);
+	c.set('firewall', sid, 'src_dport', plan.ext_port);
+	c.set('firewall', sid, 'dest_port', plan.dest_port);
+	c.set('firewall', sid, 'dest_ip', plan.dest_ip);
+	if (plan.enabled) c.delete('firewall', sid, 'enabled'); else c.set('firewall', sid, 'enabled', '0');
+
+	if (!c.commit('firewall')) die('提交 firewall 配置失败');
+	return sid;
+}
+
+function validate_dmz_change(a, netCfg) {
+	let enabled = a.enabled == '1' || a.enabled === true || a.enabled == 'true';
+	let ip = enabled ? ipv4_to_int(a.dest_ip ?? '') : null;
+	let lan = netCfg.lan;
+	let sub = lan ? cidr_of_lan(lan, lan.netmask) : null;
+
+	if (enabled) {
+		if (ip == null || sub == null || (ip & sub.mask) != sub.network
+			|| ip == sub.network || ip == sub.broadcast || ip == sub.address)
+			return fail('invalid_dmz_ip', 'DMZ 主机必须是 LAN 子网内的一个主机地址');
+	}
+
+	return { ok: true, enabled: enabled, dest_ip: enabled ? int_to_ipv4(ip) : '' };
+}
+
+function apply_dmz(plan, current) {
+	let c = uci.cursor();
+	if (!c.load('firewall')) die('无法读取 firewall 配置');
+
+	if (plan.enabled) {
+		c.set('firewall', 'nm_dmz', 'redirect');
+		c.set('firewall', 'nm_dmz', 'name', 'DMZ (Network Manager)');
+		c.set('firewall', 'nm_dmz', 'src', 'wan');
+		c.set('firewall', 'nm_dmz', 'dest', 'lan');
+		c.set('firewall', 'nm_dmz', 'target', 'DNAT');
+		c.set('firewall', 'nm_dmz', 'proto', 'all');
+		c.set('firewall', 'nm_dmz', 'family', 'ipv4');
+		c.set('firewall', 'nm_dmz', 'dest_ip', plan.dest_ip);
+		c.delete('firewall', 'nm_dmz', 'enabled');
+	}
+	else if (current != null) {
+		c.delete('firewall', 'nm_dmz');
+	}
+
+	if (!c.commit('firewall')) die('提交 firewall 配置失败');
 }
 
 const methods = {
@@ -2578,6 +2916,130 @@ const methods = {
 			};
 
 			return commit_dhcp_transaction(req, 'ipv6', LAN, rawNetwork, rawDhcp, null, applyFn, verifyFn, 'IPv6 配置');
+		}
+	},
+
+	save_firewall_zone: {
+		args: { section: '', base_revision: '', name: '', networks: '', input: 'REJECT', output: 'ACCEPT', forward: 'REJECT', masq: '', mtu_fix: '', allow_wan: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary(); if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision(); if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+			let netCfg = read_config('network'); let fwCfg = read_config('firewall');
+			let plan = validate_zone_change(a, netCfg, fwCfg, a.section ?? '');
+			if (!plan.ok) { req.reply(plan); return null; }
+			if (plan.no_change) { req.reply(fail('no_change', '防火墙区域没有变化')); return null; }
+			let rawNetwork = read_text(NETWORK_FILE); let rawDhcp = read_text(DHCP_FILE); let rawFirewall = read_text(FIREWALL_FILE);
+			if (rawNetwork == null || rawDhcp == null || rawFirewall == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp/firewall 配置')); return null; }
+			let creating = (a.section ?? '') == '';
+			let applyFn = function() { apply_firewall_zone(plan, fwCfg, creating); };
+			let verifyFn = function() {
+				let z = null;
+				for (let k in read_config('firewall')) {
+					let sec = read_config('firewall')[k];
+					if (sec['.type'] == 'zone' && sec.name == plan.name) z = sec;
+				}
+				if (z == null) return false;
+				return z.input == plan.input && z.output == plan.output && z.forward == plan.forward
+					&& dns_array_equal(as_array(z.network), plan.networks) && firewall_runtime_up();
+			};
+			return commit_dhcp_transaction(req, 'firewall_zone', plan.name, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, '防火墙区域');
+		}
+	},
+
+	delete_firewall_zone: {
+		args: { section: '', base_revision: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args; let task = pending_summary(); if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision(); if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+			let fwCfg = read_config('firewall'); let sec = fwCfg[a.section ?? ''];
+			if (!sec || sec['.type'] != 'zone') { req.reply(fail('zone_not_found', '防火墙区域不存在')); return null; }
+			if (sec.name == 'lan' || sec.name == 'wan') { req.reply(fail('zone_builtin', '不能删除内置 lan/wan 区域')); return null; }
+			if (length(as_array(sec.network)) > 0) { req.reply(fail('zone_has_networks', '请先把该区域内的接口移出', { networks: as_array(sec.network) })); return null; }
+			for (let k in fwCfg) {
+				if (fwCfg[k]['.type'] == 'redirect' && k != 'nm_dmz' && (fwCfg[k].src == sec.name || fwCfg[k].dest == sec.name)) { req.reply(fail('zone_in_use_by_redirect', '区域仍被端口转发规则引用')); return null; }
+			}
+			let rawNetwork = read_text(NETWORK_FILE); let rawDhcp = read_text(DHCP_FILE); let rawFirewall = read_text(FIREWALL_FILE);
+			if (rawNetwork == null || rawDhcp == null || rawFirewall == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp/firewall 配置')); return null; }
+			let sid = a.section;
+			let applyFn = function() {
+				let c = uci.cursor(); if (!c.load('firewall')) die('无法读取 firewall 配置');
+				for (let k in fwCfg) {
+					let f = fwCfg[k];
+					if (f['.type'] == 'forwarding' && (f.src == sec.name || f.dest == sec.name))
+						c.delete('firewall', k);
+				}
+				c.delete('firewall', sid); if (!c.commit('firewall')) die('提交 firewall 配置失败');
+			};
+			let verifyFn = function() { return read_config('firewall')[sid] == null && firewall_runtime_up(); };
+			return commit_dhcp_transaction(req, 'firewall_zone', sec.name ?? sid, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, '防火墙区域');
+		}
+	},
+
+	save_redirect: {
+		args: { section: '', base_revision: '', name: '', proto: 'tcp', ext_port: '', dest_ip: '', dest_port: '', enabled: '1', timeout: 0 },
+		call: function(req) {
+			let a = req.args; let task = pending_summary(); if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision(); if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+			let netCfg = read_config('network'); let fwCfg = read_config('firewall');
+			let plan = validate_redirect_change(a, netCfg, fwCfg, a.section ?? '');
+			if (!plan.ok) { req.reply(plan); return null; }
+			if (plan.no_change) { req.reply(fail('no_change', '端口转发规则没有变化')); return null; }
+			let rawNetwork = read_text(NETWORK_FILE); let rawDhcp = read_text(DHCP_FILE); let rawFirewall = read_text(FIREWALL_FILE);
+			if (rawNetwork == null || rawDhcp == null || rawFirewall == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp/firewall 配置')); return null; }
+			let creating = (a.section ?? '') == '';
+			let applyFn = function() { apply_redirect(plan, creating); };
+			let verifyFn = function() {
+				let found = null;
+				for (let k in read_config('firewall')) {
+					let sec = read_config('firewall')[k];
+					if (sec['.type'] == 'redirect' && k != 'nm_dmz' && sec.name == plan.name && sec.src_dport == plan.ext_port && sec.dest_ip == plan.dest_ip) found = sec;
+				}
+				return found != null && found.proto == plan.proto && (found.dest_port ?? '') == plan.dest_port && firewall_runtime_up();
+			};
+			return commit_dhcp_transaction(req, 'port_forward', plan.name, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, '端口转发');
+		}
+	},
+
+	delete_redirect: {
+		args: { section: '', base_revision: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args; let task = pending_summary(); if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision(); if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+			let fwCfg = read_config('firewall'); let sec = fwCfg[a.section ?? ''];
+			if (!sec || sec['.type'] != 'redirect' || a.section == 'nm_dmz') { req.reply(fail('redirect_not_found', '端口转发规则不存在')); return null; }
+			let rawNetwork = read_text(NETWORK_FILE); let rawDhcp = read_text(DHCP_FILE); let rawFirewall = read_text(FIREWALL_FILE);
+			if (rawNetwork == null || rawDhcp == null || rawFirewall == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp/firewall 配置')); return null; }
+			let sid = a.section;
+			let applyFn = function() {
+				let c = uci.cursor(); if (!c.load('firewall')) die('无法读取 firewall 配置');
+				c.delete('firewall', sid); if (!c.commit('firewall')) die('提交 firewall 配置失败');
+			};
+			let verifyFn = function() { return read_config('firewall')[sid] == null && firewall_runtime_up(); };
+			return commit_dhcp_transaction(req, 'port_forward', sec.name ?? sid, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, '端口转发');
+		}
+	},
+
+	save_dmz: {
+		args: { base_revision: '', enabled: '0', dest_ip: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args; let task = pending_summary(); if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision(); if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+			let netCfg = read_config('network'); let fwCfg = read_config('firewall');
+			let current = fwCfg['nm_dmz'] ?? null;
+			let plan = validate_dmz_change(a, netCfg);
+			if (!plan.ok) { req.reply(plan); return null; }
+			let curEnabled = current != null && current.enabled != '0';
+			if (curEnabled == plan.enabled && (!plan.enabled || (current.dest_ip ?? '') == plan.dest_ip)) { req.reply(fail('no_change', 'DMZ 配置没有变化')); return null; }
+			let rawNetwork = read_text(NETWORK_FILE); let rawDhcp = read_text(DHCP_FILE); let rawFirewall = read_text(FIREWALL_FILE);
+			if (rawNetwork == null || rawDhcp == null || rawFirewall == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp/firewall 配置')); return null; }
+			let applyFn = function() { apply_dmz(plan, current); };
+			let verifyFn = function() {
+				let d = read_config('firewall')['nm_dmz'] ?? null;
+				if (!plan.enabled) return d == null && firewall_runtime_up();
+				return d != null && d['.type'] == 'redirect' && d.dest_ip == plan.dest_ip && d.proto == 'all' && firewall_runtime_up();
+			};
+			return commit_dhcp_transaction(req, 'dmz', plan.enabled ? plan.dest_ip : 'off', rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, 'DMZ');
 		}
 	},
 

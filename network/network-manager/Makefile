@@ -8,7 +8,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=network-manager
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=15
+PKG_RELEASE:=17
 
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=Network Manager maintainers

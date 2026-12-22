@@ -16,6 +16,7 @@ do_reload() {
 	ubus call network reload >/dev/null 2>&1
 	sleep 1
 	/etc/init.d/dnsmasq reload >/dev/null 2>&1
+	[ -x /etc/init.d/firewall ] && /etc/init.d/firewall reload >/dev/null 2>&1
 	[ -x /etc/init.d/odhcpd ] && /etc/init.d/odhcpd reload >/dev/null 2>&1
 	[ -x /etc/init.d/dropbear ] && /etc/init.d/dropbear restart >/dev/null 2>&1
 	sleep 1

@@ -16,7 +16,8 @@
   },
   "firewall": {
     "zlan": { ".type": "zone", ".name": "zlan", "name": "lan", "network": "lan", "input": "ACCEPT", "forward": "ACCEPT" },
-    "zwan": { ".type": "zone", ".name": "zwan", "name": "wan", "network": [ "wan", "wan6", "wan2" ], "input": "REJECT", "forward": "DROP" }
+    "zwan": { ".type": "zone", ".name": "zwan", "name": "wan", "network": [ "wan", "wan6", "wan2" ], "input": "REJECT", "forward": "DROP" },
+    "fwlan": { ".type": "forwarding", ".name": "fwlan", "src": "lan", "dest": "wan" }
   },
   "wireless": {
     "radio0": { ".type": "wifi-device", ".name": "radio0" },
