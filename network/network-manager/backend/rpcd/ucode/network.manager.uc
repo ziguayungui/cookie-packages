@@ -421,6 +421,7 @@ function interface_summary(name, cfg, rt) {
 		dns: rt?.['dns-server'] ?? [],
 		ipv6: map(rt?.['ipv6-address'] ?? [], a => `${a.address}/${a.prefix ?? a.mask ?? 128}`),
 		config_ipaddr: sub?.cidr ?? as_array(cfg.ipaddr)[0] ?? null,
+		metric: cfg.metric != null && cfg.metric != '' ? int(cfg.metric) : null,
 		config_gateway: cfg.gateway ?? null,
 		config_dns: as_array(cfg.dns),
 		username: cfg.username ?? null,
@@ -2834,6 +2835,44 @@ const methods = {
 			};
 			let verifyFn = function() { return read_config('network')[section] == null; };
 			return commit_dhcp_transaction(req, 'local_network', section, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, '本地网络接口');
+		}
+	},
+
+	/* Multiple WAN default route priority via netifd interface metric. */
+	save_wan_metric: {
+		args: { name: '', base_revision: '', metric: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary(); if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision(); if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+			let netCfg = read_config('network');
+			let name = a.name ?? '';
+			let cfg = netCfg[name];
+			if (!cfg || cfg['.type'] != 'interface') { req.reply(fail('wan_not_found', 'WAN 接口不存在')); return null; }
+			let zone = zone_of_network(read_config('firewall'))[name] ?? '';
+			if (zone != 'wan') { req.reply(fail('wan_not_editable', '只能调整属于 wan 防火墙区域的上网接口优先级')); return null; }
+			let raw = `${a.metric ?? ''}`;
+			let value = null;
+			if (raw != '') {
+				if (match(raw, /^[0-9]{1,5}$/) == null || int(raw) < 1 || int(raw) > 65535) { req.reply(fail('invalid_metric', '路由 metric 必须是 1–65535 的整数，留空表示使用默认值')); return null; }
+				value = int(raw);
+			}
+			let cur = cfg.metric != null && cfg.metric != '' ? int(cfg.metric) : null;
+			if (cur == value) { req.reply(fail('no_change', 'WAN 优先级没有变化')); return null; }
+			let rawNetwork = read_text(NETWORK_FILE); let rawDhcp = read_text(DHCP_FILE);
+			if (rawNetwork == null || rawDhcp == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp 配置')); return null; }
+			let applyFn = function() {
+				let c = uci.cursor(); if (!c.load('network')) die('无法读取 network 配置');
+				if (value == null) c.delete('network', name, 'metric'); else c.set('network', name, 'metric', `${value}`);
+				if (!c.commit('network')) die('提交 network 配置失败');
+			};
+			let verifyFn = function() {
+				let got = read_config('network')[name];
+				if (got == null) return false;
+				let gv = got.metric != null && got.metric != '' ? int(got.metric) : null;
+				return gv == value;
+			};
+			return commit_dhcp_transaction(req, 'wan_priority', name, rawNetwork, rawDhcp, null, applyFn, verifyFn, 'WAN 默认路由优先级');
 		}
 	},
 

@@ -280,5 +280,22 @@ ok(dm.code == 'invalid_dmz_ip', 'DMZ 拒绝 LAN 子网外地址');
 dm = invoke('save_dmz', { base_revision: o.revision, enabled: '0', dest_ip: '' }).value;
 ok(dm.code == 'no_change', '关闭不存在的 DMZ 检测无变化');
 
+printf('\n[WAN route priority]\n');
+ok(find(o.wan, w => w.name == 'wan') != null && find(o.wan, w => w.name == 'wan').metric == null, 'overview 返回 WAN metric 默认空');
+let wm = invoke('save_wan_metric', { name: 'missing', base_revision: o.revision, metric: '20' }).value;
+ok(wm.code == 'wan_not_found', '拒绝不存在 WAN 的优先级修改');
+wm = invoke('save_wan_metric', { name: 'lan', base_revision: o.revision, metric: '20' }).value;
+ok(wm.code == 'wan_not_editable', '拒绝把非 WAN zone 接口设置路由优先级');
+wm = invoke('save_wan_metric', { name: 'wan', base_revision: o.revision, metric: 'abc' }).value;
+ok(wm.code == 'invalid_metric', '拒绝非法 metric 字符串');
+wm = invoke('save_wan_metric', { name: 'wan', base_revision: o.revision, metric: '0' }).value;
+ok(wm.code == 'invalid_metric', '拒绝 metric 0');
+wm = invoke('save_wan_metric', { name: 'wan', base_revision: o.revision, metric: '70000' }).value;
+ok(wm.code == 'invalid_metric', '拒绝超出范围 metric');
+wm = invoke('save_wan_metric', { name: 'wan', base_revision: o.revision, metric: '' }).value;
+ok(wm.code == 'no_change', '默认 metric 空值检测无变化');
+wm = invoke('save_wan_metric', { name: 'wan', base_revision: o.revision, metric: '20' }).value;
+ok(wm.ok == false && wm.code == 'apply_failed', '离线桩中有效 metric 修改进入写路径后安全失败');
+
 printf('\n结果：%d 通过，%d 失败\n', passes, fails);
 exit(fails == 0 ? 0 : 1);
