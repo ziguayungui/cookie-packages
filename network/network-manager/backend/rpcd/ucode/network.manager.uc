@@ -20,6 +20,7 @@ const digest = require('digest');
 const NETWORK_FILE = '/etc/config/network';
 const DHCP_FILE = '/etc/config/dhcp';
 const FIREWALL_FILE = '/etc/config/firewall';
+const DOH_FILE = '/etc/config/https-dns-proxy';
 const WIRELESS_FILE = '/etc/config/wireless';
 
 const STATE_DIR = '/etc/network-manager';
@@ -680,6 +681,70 @@ function read_dhcp_leases() {
 	return out;
 }
 
+function dnsmasq_section(dhcpCfg) {
+	for (let k in dhcpCfg)
+		if (dhcpCfg[k]['.type'] == 'dnsmasq')
+			return k;
+	return null;
+}
+
+function get_dns_state(dhcpCfg, dohCfg) {
+	let dk = dnsmasq_section(dhcpCfg);
+	let dm = dk != null ? dhcpCfg[dk] : {};
+	let main = null;
+	let inst = null;
+	let insts = [];
+
+	for (let k in dohCfg) {
+		let sec = dohCfg[k];
+		if (sec['.type'] == 'main') main = sec;
+		if (sec['.type'] == 'https-dns-proxy') { inst = sec; push(insts, sec); }
+	}
+
+	let dohEnabled = main != null && main.nm_enabled == '1';
+	let servers = [];
+
+	for (let v in as_array(dm.server))
+		if (type(v) == 'string' && index(v, '/') < 0)
+			push(servers, v);
+
+	let mode = 'auto';
+
+	if (dohEnabled)
+		mode = 'doh';
+	else if ((dm.noresolv ?? '') == '1' && length(servers) > 0)
+		mode = 'custom';
+
+	return {
+		mode: mode,
+		servers: mode == 'custom' ? servers : [],
+		doh: {
+			enabled: dohEnabled,
+			url: inst != null ? (inst.resolver_url ?? '') : '',
+			bootstrap: inst != null ? (inst.bootstrap_dns ?? '') : ''
+		},
+		doh_available: fs.stat('/usr/sbin/https-dns-proxy') != null,
+		doh_instances: length(insts)
+	};
+}
+
+function build_doh_config(url, bootstrap) {
+	return "config main 'config'\n"
+		+ "\toption nm_enabled '1'\n"
+		+ "\toption dnsmasq_config_update '*'\n"
+		+ "\toption force_dns '0'\n"
+		+ "\toption notrack_dns '0'\n"
+		+ "\toption force_ip_family 'auto'\n"
+		+ "\toption listen_addr '127.0.0.1'\n"
+		+ "\toption user 'nobody'\n"
+		+ "\toption group 'nogroup'\n"
+		+ "\n"
+		+ "config https-dns-proxy 'nm_doh'\n"
+		+ "\toption resolver_url '" + url + "'\n"
+		+ "\toption bootstrap_dns '" + bootstrap + "'\n"
+		+ "\toption listen_port '5053'\n";
+}
+
 function build_overview() {
 	let netCfg = read_config('network');
 	let dhcpCfg = read_config('dhcp');
@@ -909,6 +974,7 @@ function build_overview() {
 		bridges: bridges,
 		zones: zoneViews,
 		firewall: { zones: zoneViews, redirects: fwRedirects, dmz: fwDmz },
+		dns: get_dns_state(dhcpCfg, read_config('https-dns-proxy')),
 		reservations: dhcp_host_list(dhcpCfg),
 		leases: read_dhcp_leases(),
 		task: pending_summary(),
@@ -1093,13 +1159,34 @@ function verify_lan_runtime(sub) {
 	return false;
 }
 
-function restore_own_files(beforeNetwork, beforeDhcp, beforeFirewall) {
+function sync_doh_service() {
+	if (fs.stat('/etc/init.d/https-dns-proxy') == null)
+		return;
+
+	let want = trim(run_cmd('uci -q get https-dns-proxy.config.nm_enabled 2>/dev/null') ?? '');
+
+	if (want == '1') {
+		run_cmd('/etc/init.d/https-dns-proxy enable >/dev/null 2>&1');
+		run_cmd('/etc/init.d/https-dns-proxy restart >/dev/null 2>&1');
+	}
+	else {
+		run_cmd('/etc/init.d/https-dns-proxy stop >/dev/null 2>&1');
+		run_cmd('/etc/init.d/https-dns-proxy disable >/dev/null 2>&1');
+	}
+}
+
+function restore_own_files(beforeNetwork, beforeDhcp, beforeFirewall, beforeDoh) {
 	try {
 		fs.writefile(NETWORK_FILE, beforeNetwork);
 		fs.writefile(DHCP_FILE, beforeDhcp);
 
 		if (beforeFirewall != null)
 			fs.writefile(FIREWALL_FILE, beforeFirewall);
+
+		if (beforeDoh != null) {
+			fs.writefile(DOH_FILE, beforeDoh);
+			sync_doh_service();
+		}
 
 		reload_network_and_dhcp();
 	}
@@ -1377,7 +1464,7 @@ function validate_reservation_change(a, netCfg, dhcpCfg, section) {
 		};
 }
 
-function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, label) {
+function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, label, rawDoh) {
 		let timeout = timeout_from_arg(req.args.timeout);
 		let id = sprintf('%d', time());
 		let tmpDir = STATE_DIR + '/.pending.new';
@@ -1391,6 +1478,9 @@ function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, rawFire
 			if (rawFirewall != null)
 				fs.writefile(tmpDir + '/before.firewall', rawFirewall);
 
+			if (rawDoh != null)
+				fs.writefile(tmpDir + '/before.doh', rawDoh);
+
 			fs.writefile(tmpDir + '/id', id);
 
 			applyFn();
@@ -1398,8 +1488,10 @@ function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, rawFire
 			let finalNetwork = read_text(NETWORK_FILE);
 			let finalDhcp = read_text(DHCP_FILE);
 			let finalFirewall = rawFirewall != null ? read_text(FIREWALL_FILE) : null;
+			let finalDoh = rawDoh != null ? read_text(DOH_FILE) : null;
 
-			if (finalNetwork == null || finalDhcp == null || (rawFirewall != null && finalFirewall == null))
+			if (finalNetwork == null || finalDhcp == null || (rawFirewall != null && finalFirewall == null)
+				|| (rawDoh != null && finalDoh == null))
 				die('无法保存修改后的最终快照');
 
 			fs.writefile(tmpDir + '/final.network', finalNetwork);
@@ -1408,11 +1500,17 @@ function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, rawFire
 			if (finalFirewall != null)
 				fs.writefile(tmpDir + '/final.firewall', finalFirewall);
 
+			if (finalDoh != null)
+				fs.writefile(tmpDir + '/final.doh', finalDoh);
+
 			let expectedFirewall = rawFirewall != null ? finalFirewall : read_text(FIREWALL_FILE);
+			let expectedDoh = rawDoh != null ? finalDoh : null;
 			fs.writefile(tmpDir + '/expected.network', finalNetwork);
 			fs.writefile(tmpDir + '/expected.dhcp', finalDhcp);
 			if (expectedFirewall != null)
 				fs.writefile(tmpDir + '/expected.firewall', expectedFirewall);
+			if (expectedDoh != null)
+				fs.writefile(tmpDir + '/expected.doh', expectedDoh);
 			fs.writefile(tmpDir + '/state', 'pending');
 			fs.writefile(tmpDir + '/deadline', sprintf('%d', deadline));
 			fs.writefile(tmpDir + '/timeout', sprintf('%d', timeout));
@@ -1462,7 +1560,7 @@ function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, rawFire
 		}
 		catch (e) {
 			run_cmd('rm -rf ' + shell_quote(tmpDir));
-			restore_own_files(rawNetwork, rawDhcp, rawFirewall);
+			restore_own_files(rawNetwork, rawDhcp, rawFirewall, rawDoh);
 
 			if (exists(PENDING_DIR))
 				run_cmd('rm -rf ' + shell_quote(PENDING_DIR));
@@ -2151,6 +2249,100 @@ function apply_dmz(plan, current) {
 	}
 
 	if (!c.commit('firewall')) die('提交 firewall 配置失败');
+}
+
+function validate_dns_change(a, dhcpCfg, dohCfg) {
+	let mode = trim(`${a.mode ?? ''}`);
+
+	if (mode != 'auto' && mode != 'custom' && mode != 'doh')
+		return fail('invalid_dns_mode', 'DNS 模式必须是 auto、custom 或 doh');
+
+	let state = get_dns_state(dhcpCfg, dohCfg);
+	let servers = [];
+	let url = '';
+	let bootstrap = '';
+
+	if (mode == 'custom') {
+		let r = parse_dns_input(a.servers ?? '');
+
+		if (!r.ok)
+			return fail('invalid_dns_servers', '自定义上游 DNS 必须是合法 IPv4 地址，多个用逗号/空格分隔');
+
+		servers = r.list;
+
+		if (length(servers) == 0)
+			return fail('invalid_dns_servers', '至少填写一个自定义上游 DNS');
+	}
+
+	if (mode == 'doh') {
+		if (!state.doh_available)
+			return fail('doh_unavailable', '未安装 https-dns-proxy，无法启用 DoH；请先从软件源安装该包');
+
+		url = trim(`${a.doh_url ?? ''}`);
+		if (length(url) > 200 || index(url, 'https://') != 0 || match(url, /[[:space:]"'<>]/) != null)
+			return fail('invalid_doh_url', 'DoH URL 必须以 https:// 开头，且不能包含空格或引号');
+
+		let braw = trim(`${a.doh_bootstrap ?? ''}`);
+		if (braw == '') braw = '1.1.1.1,1.0.0.1';
+		let br = parse_dns_input(braw);
+		if (!br.ok || length(br.list) == 0)
+			return fail('invalid_doh_bootstrap', 'DoH bootstrap DNS 必须是合法 IPv4 地址，多个用逗号/空格分隔');
+		bootstrap = join(',', br.list);
+	}
+
+	let noChange = state.mode == mode;
+
+	if (noChange && mode == 'custom')
+		noChange = dns_array_equal(state.servers, servers);
+
+	if (noChange && mode == 'doh')
+		noChange = state.doh.url == url && state.doh.bootstrap == bootstrap;
+
+	return {
+		ok: true, mode: mode, servers: servers, doh_url: url, doh_bootstrap: bootstrap,
+		no_change: noChange
+	};
+}
+
+function apply_dns_choice(plan) {
+	if (plan.mode == 'doh') {
+		run_cmd('/etc/init.d/https-dns-proxy stop >/dev/null 2>&1');
+		fs.writefile(DOH_FILE, build_doh_config(plan.doh_url, plan.doh_bootstrap));
+		run_cmd('/etc/init.d/https-dns-proxy enable >/dev/null 2>&1');
+		run_cmd('/etc/init.d/https-dns-proxy restart >/dev/null 2>&1');
+		run_cmd('sleep 1');
+		return;
+	}
+
+	run_cmd('/etc/init.d/https-dns-proxy stop >/dev/null 2>&1');
+	run_cmd('/etc/init.d/https-dns-proxy disable >/dev/null 2>&1');
+
+	if (exists(DOH_FILE)) {
+		let dc = uci.cursor();
+		if (dc.load('https-dns-proxy')) {
+			if (dc.get_all('https-dns-proxy', 'config') != null)
+				dc.set('https-dns-proxy', 'config', 'nm_enabled', '0');
+			dc.commit('https-dns-proxy');
+		}
+	}
+
+	let before = read_config('dhcp');
+	let dk = dnsmasq_section(before);
+	if (dk == null) die('找不到 dnsmasq 配置节');
+	let c = uci.cursor();
+	if (!c.load('dhcp')) die('无法读取 dhcp 配置');
+	c.delete('dhcp', dk, 'server');
+	c.delete('dhcp', dk, 'noresolv');
+	c.delete('dhcp', dk, 'doh_backup_server');
+	c.delete('dhcp', dk, 'doh_backup_noresolv');
+
+	if (plan.mode == 'custom') {
+		c.set('dhcp', dk, 'noresolv', '1');
+		for (let srv in plan.servers)
+			c.list_append('dhcp', dk, 'server', srv);
+	}
+
+	if (!c.commit('dhcp')) die('提交 dhcp 配置失败');
 }
 
 const methods = {
@@ -3109,6 +3301,36 @@ const methods = {
 				return d != null && d['.type'] == 'redirect' && d.dest_ip == plan.dest_ip && d.proto == 'all' && firewall_runtime_up();
 			};
 			return commit_dhcp_transaction(req, 'dmz', plan.enabled ? plan.dest_ip : 'off', rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, 'DMZ');
+		}
+	},
+
+	save_dns: {
+		args: { base_revision: '', mode: '', servers: '', doh_url: '', doh_bootstrap: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary(); if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision(); if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+			let dhcpCfg = read_config('dhcp');
+			let dohCfg = read_config('https-dns-proxy');
+			let plan = validate_dns_change(a, dhcpCfg, dohCfg);
+			if (!plan.ok) { req.reply(plan); return null; }
+			if (plan.no_change) { req.reply(fail('no_change', 'DNS 配置没有变化')); return null; }
+			let rawNetwork = read_text(NETWORK_FILE); let rawDhcp = read_text(DHCP_FILE); let rawFirewall = read_text(FIREWALL_FILE); let rawDoh = read_text(DOH_FILE);
+			if (rawNetwork == null || rawDhcp == null || rawFirewall == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp/firewall 配置')); return null; }
+			let applyFn = function() { apply_dns_choice(plan); };
+			let verifyFn = function() {
+				let st = get_dns_state(read_config('dhcp'), read_config('https-dns-proxy'));
+				if (plan.mode == 'auto') return st.mode == 'auto';
+				if (plan.mode == 'custom') return st.mode == 'custom' && dns_array_equal(st.servers, plan.servers);
+				if (st.mode != 'doh' || st.doh.url != plan.doh_url || st.doh.bootstrap != plan.doh_bootstrap) return false;
+				for (let i = 0; i < 20; i++) {
+					let up = run_cmd('pidof https-dns-proxy >/dev/null 2>&1 && echo nm_doh_up');
+					if (index(up, 'nm_doh_up') >= 0) return true;
+					run_cmd('sleep 1');
+				}
+				return false;
+			};
+			return commit_dhcp_transaction(req, 'dns', plan.mode, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, 'DNS 配置', rawDoh);
 		}
 	},
 

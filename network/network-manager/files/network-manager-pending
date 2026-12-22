@@ -28,6 +28,9 @@ copy_before() {
 	if [ -f "$DIR/before.firewall" ]; then
 		cp "$DIR/before.firewall" /etc/config/firewall || return 1
 	fi
+	if [ -f "$DIR/before.doh" ]; then
+		cp "$DIR/before.doh" /etc/config/https-dns-proxy || return 1
+	fi
 }
 
 copy_final() {
@@ -36,6 +39,23 @@ copy_final() {
 	if [ -f "$DIR/final.firewall" ]; then
 		cp "$DIR/final.firewall" /etc/config/firewall || return 1
 	fi
+	if [ -f "$DIR/final.doh" ]; then
+		cp "$DIR/final.doh" /etc/config/https-dns-proxy || return 1
+	fi
+}
+
+sync_doh_service() {
+	[ -x /etc/init.d/https-dns-proxy ] || return 0
+	want=$(uci -q get https-dns-proxy.config.nm_enabled 2>/dev/null || true)
+	if [ "$want" = "1" ]; then
+		/etc/init.d/https-dns-proxy enable >/dev/null 2>&1
+		/etc/init.d/https-dns-proxy restart >/dev/null 2>&1
+	else
+		/etc/init.d/https-dns-proxy stop >/dev/null 2>&1
+		/etc/init.d/https-dns-proxy disable >/dev/null 2>&1
+	fi
+	sleep 1
+	return 0
 }
 
 file_hash() {
@@ -43,10 +63,14 @@ file_hash() {
 }
 
 snapshot_unchanged() {
-	for f in network dhcp firewall; do
+	for f in network dhcp firewall doh; do
 		[ -f "$DIR/expected.$f" ] || continue
-		[ -f "/etc/config/$f" ] || return 1
-		[ "$(file_hash "/etc/config/$f")" = "$(file_hash "$DIR/expected.$f")" ] || return 1
+		case "$f" in
+			doh) current=/etc/config/https-dns-proxy ;;
+			*) current="/etc/config/$f" ;;
+		esac
+		[ -f "$current" ] || return 1
+		[ "$(file_hash "$current")" = "$(file_hash "$DIR/expected.$f")" ] || return 1
 	done
 	return 0
 }
@@ -58,6 +82,10 @@ record_conflict() {
 	printf '%s|%s|%s|%s\n' "$(date +%s)" "$phase" "$kind" "$target" > "$BASE/conflict.tmp" && mv -f "$BASE/conflict.tmp" "$BASE/conflict"
 	log "external configuration change detected during $phase for $kind/$target; kept live config and removed pending transaction"
 	rm -rf "$DIR"
+}
+
+has_doh_snapshot() {
+	[ -f "$DIR/before.doh" ] || [ -f "$DIR/final.doh" ]
 }
 
 CMD="${1:-}"
@@ -84,6 +112,7 @@ if [ "$CMD" = "boot" ]; then
 	else
 		copy_before && log "boot: rolled back unconfirmed network transaction"
 	fi
+	if has_doh_snapshot; then sync_doh_service; fi
 	rm -rf "$DIR"
 	exit 0
 fi
@@ -115,6 +144,7 @@ case "$CMD" in
 		if [ "$needs" = "1" ]; then
 			copy_final || { echo "ERR:copy_final"; exit 1; }
 			do_reload
+			if has_doh_snapshot; then sync_doh_service; fi
 		fi
 		rm -rf "$DIR"
 		echo "OK"
@@ -129,6 +159,7 @@ case "$CMD" in
 		fi
 		copy_before || { echo "ERR:copy_before"; exit 1; }
 		do_reload
+		if has_doh_snapshot; then sync_doh_service; fi
 		rm -rf "$DIR"
 		echo "OK"
 		exit 0

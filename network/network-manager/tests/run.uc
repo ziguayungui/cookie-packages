@@ -297,5 +297,20 @@ ok(wm.code == 'no_change', '默认 metric 空值检测无变化');
 wm = invoke('save_wan_metric', { name: 'wan', base_revision: o.revision, metric: '20' }).value;
 ok(wm.ok == false && wm.code == 'apply_failed', '离线桩中有效 metric 修改进入写路径后安全失败');
 
+printf('\n[DNS upstream and DoH]\n');
+ok(o.dns && o.dns.mode == 'auto' && length(o.dns.servers) == 0 && o.dns.doh_available == false, 'overview 返回 DNS 自动模式与 DoH 不可用');
+let dn = invoke('save_dns', { base_revision: o.revision, mode: 'weird' }).value;
+ok(dn.code == 'invalid_dns_mode', '拒绝非法 DNS 模式');
+dn = invoke('save_dns', { base_revision: o.revision, mode: 'custom', servers: 'bad-dns' }).value;
+ok(dn.code == 'invalid_dns_servers', '拒绝非法自定义上游 DNS');
+dn = invoke('save_dns', { base_revision: o.revision, mode: 'custom', servers: '' }).value;
+ok(dn.code == 'invalid_dns_servers', '要求自定义模式至少一个 DNS');
+dn = invoke('save_dns', { base_revision: o.revision, mode: 'auto' }).value;
+ok(dn.code == 'no_change', '自动 DNS 模式检测无变化');
+dn = invoke('save_dns', { base_revision: o.revision, mode: 'custom', servers: '1.1.1.1,8.8.8.8' }).value;
+ok(dn.ok == false && dn.code == 'apply_failed', '离线桩中有效自定义 DNS 进入写路径后安全失败');
+dn = invoke('save_dns', { base_revision: o.revision, mode: 'doh', doh_url: 'https://cloudflare-dns.com/dns-query', doh_bootstrap: '1.1.1.1' }).value;
+ok(dn.code == 'doh_unavailable', '未安装 DoH 组件时拒绝 DoH');
+
 printf('\n结果：%d 通过，%d 失败\n', passes, fails);
 exit(fails == 0 ? 0 : 1);
