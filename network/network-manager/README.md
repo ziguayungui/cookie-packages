@@ -4,11 +4,11 @@ Standalone OpenWrt network management backend, independent from `wifi-manager`. 
 
 ## Package
 
-- `network-manager` 0.1.0-r15 (`noarch`)
+- `network-manager` 0.1.0-r27 (`noarch`)
 - Depends: `rpcd`, `rpcd-mod-ucode`, `ucode-mod-uci`, `ucode-mod-fs`, `ucode-mod-digest`
 - Install path: `network/network-manager` in `cookie-packages`
 
-## Implemented slices (0.1.0-r15)
+## Implemented slices (0.1.0-r27)
 
 Read-only:
 
@@ -55,7 +55,7 @@ Known limits: external writes from LuCI/SSH during a pending window are only det
 UCODE=/path/to/ucode sh network/network-manager/tests/run.sh
 ```
 
-87 offline checks pass: overview LAN/DHCP defaults/SSIDs/runtime addresses, 3 WAN entries, port ownership, runtime-unavailable degradation, and validation errors (revision, CIDR, prefix, public subnet, DHCP range/gateway conflicts, WAN overlap, lease, no-change). Mock UCI is read-only, so the valid update path is deliberately expected to fail safely there; actual apply/confirm/rollback is validated on the device.
+137 offline checks pass: overview LAN/DHCP defaults/SSIDs/runtime addresses, 3 WAN entries, port ownership, runtime-unavailable degradation, and validation errors (revision, CIDR, prefix, public subnet, DHCP range/gateway conflicts, WAN overlap, lease, no-change). Mock UCI is read-only, so the valid update path is deliberately expected to fail safely there; actual apply/confirm/rollback is validated on the device.
 
 ## On-device verification (2026-12-21)
 
@@ -105,3 +105,27 @@ Offline suite 87 passing (adds bridges/zones, bridge validation, local-network v
 - IPv6: lane prefix 60→64 + DHCPv6 enabled; disabled IPv6 completely (ip6assign/ra/dhcpv6 removed/disabled); restored original prefix60/ra server/dhcpv6 disabled.
 - UI r7: tabs (本地网络/WAN 上网/IPv6/网桥与端口), top quick “编辑主网络”, visible local network edit controls, add/edit/delete local network and bridge dialogs, IPv6 tab with WAN6 read-only status and LAN IPv6 switches. Real UI checks: tab switching, dialogs open (no page errors), creation/deletion APIs; screenshots stored.
 - Still to come in v2: port role/VLAN UI, firewall zones/port-forwarding/DMZ, upstream DNS/DoH, external-change conflict protection, multi-WAN priority, plus full UI screenshot/verification after final polish.
+
+
+## v2 completion (r27/r13, 2026-12-22)
+
+The remaining network v2 capabilities are implemented and on-device verified:
+
+- **Firewall zones**: `save_firewall_zone` / `delete_firewall_zone` manage zone name, member networks, input/output/forward policy (ACCEPT/REJECT/DROP), masq/mtu_fix and WAN forwarding. Built-in `lan`/`wan` cannot be deleted; zones with networks/redirects in use are protected. `overview.firewall` exposes zones, redirects and DMZ.
+- **Port forwarding / DMZ**: `save_redirect` / `delete_redirect` create DNAT redirects from `wan` to a host inside the LAN subnet (TCP/UDP/both, single port or start-end range, internal port defaulting to external). `save_dmz` toggles a single all-ports IPv4 DMZ redirect named `nm_dmz`.
+- **Upstream DNS / DoH**: `overview.dns` reports mode `auto|custom|doh`, servers, DoH endpoint/bootstrap, availability and instance count. `save_dns {mode, servers, doh_url, doh_bootstrap}`: custom writes dnsmasq `noresolv=1` + server list; DoH writes a single `https-dns-proxy` instance (`config main 'config'`, `config https-dns-proxy 'nm_doh'`, DNS URL, bootstrap, listen 127.0.0.1:5053), enables/starts it and lets the package manage dnsmasq. `dnsmasq`/`https-dns-proxy` service state is restored on rollback; DoH requires the `https-dns-proxy` package (installed on the test target from the device feed).
+- **External-change protection**: transaction writes `expected.*` snapshots in `/etc/network-manager/pending`; helper detects on confirm finalize / rollback / boot when live network/dhcp/firewall/https-dns-proxy config differs from what this transaction left. It records `/etc/network-manager/conflict`, leaves the external live config untouched, and removes the pending task. Overview returns `conflict`; `clear_conflict` dismisses the notice. UI shows a warning banner.
+- **Multi-WAN route priority**: WAN interfaces expose `metric`; `save_wan_metric {name, metric}` sets/deletes `network.<wan>.metric` (1–65535, lower preferred). Only interfaces in the `wan` firewall zone can be changed. This is route priority only, not mwan3 load balancing.
+- **Port roles**: `save_port_role {port, base_revision, role}` with role `lan|wan|unassigned`. `lan` moves an unassigned port into the main LAN bridge; `wan` removes it from its bridge and creates an auto-managed `nmw_<port>` DHCP interface (zone wan, metric 30); `unassigned` removes it from bridge/auto WAN interface. Ports directly used by non-auto interfaces and last bridge ports are rejected. Sysfs fallback lists DSA ports after netifd drops them from `network.device status`.
+- **VLAN sub-interfaces**: `save_vlan` / `delete_vlan` create 802.1Q devices (`config device`, `type 8021q`, `ifname`, `vid` 1–4094) only on physical ports not currently in a bridge or direct interface. They appear in overview `vlans` and can be selected as the device for extra local networks (`save_local_network`).
+- **Snapshots**: helper copies `before/final/expected.doh` and syncs DoH enabled state on rollback/finalize/boot when a `.doh` snapshot is present; all firewall/DHCP/interface/write operations use the same durable confirm/rollback path.
+
+Offline tests: **137 passed** (adds firewall zone/redirect/DMZ validation, DNS mode/DoH availability, WAN metric, port role, VLAN). On-device regression (all confirmed via pending→confirm):
+
+- Firewall: created/updated/disabled/deleted TCP redirect; nftables showed the DNAT rule (`18081` then `18082`); custom testzone with/without WAN forwarding; DMZ `.250` on/off.
+- DNS: `custom 1.1.1.1,8.8.8.8` -> confirm; back to `auto`; `doh https://cloudflare-dns.com/dns-query` -> confirm (one https-dns-proxy instance, pid alive, dnsmasq pointed at 127.0.0.1#5053); back to auto (DoH stopped, dnsmasq restored).
+- Conflict: while a WAN metric transaction was pending, external `uci set network.globals.nm_conflict_probe=1; uci commit network`; confirm finalize refused to overwrite, left the external value and transaction's metric in live config, recorded `conflict`; `clear_conflict` worked.
+- Port/VLAN: `lan6` LAN→unassigned; created `lan6.20` (lan6/8021Q/vid20); created local network `vlan20net` (192.168.130.1/24, DHCP/zone lan) on it; deleted local network/VLAN; restored lan6 to LAN. Final revision matched baseline `613eff…`.
+- Final baseline after restoring original network/dhcp/firewall/https-dns-proxy files: hashes `ac9c…/7366…/ea52…`, DoH service disabled and not running, task null, conflict cleared. WiFi packages unchanged.
+
+Known boundaries: DoH requires `https-dns-proxy` from the package feed; DNS custom/bootstrap fields accept IPv4 only; VLAN is a port 802.1Q sub-interface, not bridge-vlan filtering/switch port VLAN trunking; firewall rules and forwarding policies are not individually editable; DMZ is IPv4 all-ports; multi-WAN is metric-based default route priority, not policy routing/load balancing; external conflict leaves live config untouched (a LAN-IP trial alias may remain until manual restore) and UI only warns/clears the notice.
