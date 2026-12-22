@@ -24,11 +24,17 @@ do_reload() {
 copy_before() {
 	cp "$DIR/before.network" /etc/config/network || return 1
 	cp "$DIR/before.dhcp" /etc/config/dhcp || return 1
+	if [ -f "$DIR/before.firewall" ]; then
+		cp "$DIR/before.firewall" /etc/config/firewall || return 1
+	fi
 }
 
 copy_final() {
 	cp "$DIR/final.network" /etc/config/network || return 1
 	cp "$DIR/final.dhcp" /etc/config/dhcp || return 1
+	if [ -f "$DIR/final.firewall" ]; then
+		cp "$DIR/final.firewall" /etc/config/firewall || return 1
+	fi
 }
 
 CMD="${1:-}"

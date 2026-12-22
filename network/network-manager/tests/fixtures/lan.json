@@ -4,7 +4,9 @@
     "loopback": { ".type": "interface", ".name": "loopback", "device": "lo", "proto": "static", "ipaddr": "127.0.0.1/8" },
     "wan": { ".type": "interface", ".name": "wan", "device": "pon0", "proto": "dhcp" },
     "wan6": { ".type": "interface", ".name": "wan6", "device": "pon0", "proto": "dhcpv6" },
-    "wan2": { ".type": "interface", ".name": "wan2", "device": "lan1", "proto": "dhcp" }
+    "wan2": { ".type": "interface", ".name": "wan2", "device": "lan1", "proto": "dhcp" },
+    "brlansec": { ".type": "device", ".name": "brlansec", "name": "br-lan", "type": "bridge", "ports": [ "lan2", "lan3", "lan4", "lan5", "lan6" ] },
+    "brextra": { ".type": "device", ".name": "brextra", "name": "br-extra", "type": "bridge", "ports": [] }
   },
   "dhcp": {
     "dnsmasq": { ".type": "dnsmasq", ".name": "dnsmasq", "domain": "lan" },
@@ -40,6 +42,7 @@
     "lan4": { "devtype": "dsa", "up": true, "carrier": false },
     "lan5": { "devtype": "ethernet", "up": true, "carrier": false, "speed": "10000F" },
     "lan6": { "devtype": "ethernet", "up": true, "carrier": false, "speed": "2500F" },
+    "lan7": { "devtype": "dsa", "up": true, "carrier": false },
     "phy0-ap0": { "devtype": "wlan", "up": true, "carrier": true },
     "phy1-ap0": { "devtype": "wlan", "up": true, "carrier": true },
     "pon0": { "devtype": "ethernet", "up": true, "carrier": false },

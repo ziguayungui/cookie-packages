@@ -171,8 +171,9 @@ function zone_of_network(fw) {
 function config_revision() {
 	let network = read_text(NETWORK_FILE) ?? '';
 	let dhcp = read_text(DHCP_FILE) ?? '';
+	let firewall = read_text(FIREWALL_FILE) ?? '';
 
-	return digest.sha256(network + '\n--dhcp--\n' + dhcp);
+	return digest.sha256(network + '\n--dhcp--\n' + dhcp + '\n--firewall--\n' + firewall);
 }
 
 // ---- IPv4 helpers -------------------------------------------------------
@@ -469,6 +470,7 @@ function build_lan_view(cfg, dhcp_cfg, rt, usage, bridge) {
 	return {
 		name: LAN,
 		title: '主网络',
+		primary: true,
 		zone: null,
 		proto: cfg.proto ?? null,
 		device: cfg.device ?? null,
@@ -711,15 +713,68 @@ function build_overview() {
 
 		let other = interface_summary(name, cfg, runtimeMap[name] ?? null);
 		other.zone = zone;
+		other.primary = false;
 
 		let sub = cidr_of_lan(cfg, cfg.netmask);
 		other.title = name;
 		other.ipaddr = sub?.cidr ?? null;
 		other.prefix = sub?.prefix ?? null;
-		other.editable = false;
+		other.editable = name != LAN && sub != null && other.proto == 'static' && zone != 'wan';
 		other.ssids = wirelessUsage[name] ?? [];
 
+		let dsec = dhcpCfg[name] ?? null;
+
+		if (sub != null && dsec != null) {
+			let e = dhcp_effective(dsec);
+			let st = sub.network + e.start;
+			other.dhcp = {
+				enabled: dsec.ignore != '1',
+				start: e.start, limit: e.limit, leasetime: e.leasetime,
+				start_addr: int_to_ipv4(st), end_addr: int_to_ipv4(st + e.limit - 1),
+				dns: dhcp_dns_list(dsec)
+			};
+		}
+
 		push(local, other);
+	}
+
+	// Configured bridge devices (UCI config device + type bridge).
+	let bridges = [];
+
+	for (let bsec in netCfg) {
+		let b = netCfg[bsec];
+
+		if (b['.type'] != 'device' || b.type != 'bridge' || type(b.name) != 'string')
+			continue;
+
+		let ports = as_array(b.ports);
+		let users = [];
+		let rtb = devData[b.name] ?? null;
+
+		for (let ni in ifaces)
+			if ((ifaces[ni].device ?? '') == b.name)
+				push(users, ni);
+
+		push(bridges, {
+			section: bsec,
+			name: b.name,
+			ports: ports,
+			runtime_members: rtb?.['bridge-members'] ?? ports,
+			up: rtb ? rtb.up === true : false,
+			carrier: rtb ? rtb.carrier === true : false,
+			stp: b.stp == '1' || b.stp === true,
+			used_by: users,
+			editable: true
+		});
+	}
+
+	let zoneViews = [];
+
+	for (let zk in fwCfg) {
+		let z = fwCfg[zk];
+
+		if (z['.type'] == 'zone' && type(z.name) == 'string')
+			push(zoneViews, { section: zk, name: z.name, networks: as_array(z.network) });
 	}
 
 	// Ports: devices from netifd status, excluding WiFi and bridges.
@@ -781,6 +836,8 @@ function build_overview() {
 		networks: local,
 		wan: wan,
 		ports: ports,
+		bridges: bridges,
+		zones: zoneViews,
 		reservations: dhcp_host_list(dhcpCfg),
 		leases: read_dhcp_leases(),
 		task: pending_summary()
@@ -963,10 +1020,14 @@ function verify_lan_runtime(sub) {
 	return false;
 }
 
-function restore_own_files(beforeNetwork, beforeDhcp) {
+function restore_own_files(beforeNetwork, beforeDhcp, beforeFirewall) {
 	try {
 		fs.writefile(NETWORK_FILE, beforeNetwork);
 		fs.writefile(DHCP_FILE, beforeDhcp);
+
+		if (beforeFirewall != null)
+			fs.writefile(FIREWALL_FILE, beforeFirewall);
+
 		reload_network_and_dhcp();
 	}
 	catch (e) {
@@ -1243,7 +1304,7 @@ function validate_reservation_change(a, netCfg, dhcpCfg, section) {
 		};
 }
 
-function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, applyFn, verifyFn) {
+function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, label) {
 		let timeout = timeout_from_arg(req.args.timeout);
 		let id = sprintf('%d', time());
 		let tmpDir = STATE_DIR + '/.pending.new';
@@ -1253,18 +1314,26 @@ function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, applyFn
 			run_cmd('rm -rf ' + shell_quote(tmpDir) + ' && mkdir -p ' + shell_quote(tmpDir) + ' && chmod 700 ' + shell_quote(STATE_DIR) + ' ' + shell_quote(tmpDir));
 			fs.writefile(tmpDir + '/before.network', rawNetwork);
 			fs.writefile(tmpDir + '/before.dhcp', rawDhcp);
+
+			if (rawFirewall != null)
+				fs.writefile(tmpDir + '/before.firewall', rawFirewall);
+
 			fs.writefile(tmpDir + '/id', id);
 
 			applyFn();
 
 			let finalNetwork = read_text(NETWORK_FILE);
 			let finalDhcp = read_text(DHCP_FILE);
+			let finalFirewall = rawFirewall != null ? read_text(FIREWALL_FILE) : null;
 
-			if (finalNetwork == null || finalDhcp == null)
+			if (finalNetwork == null || finalDhcp == null || (rawFirewall != null && finalFirewall == null))
 				die('无法保存修改后的最终快照');
 
 			fs.writefile(tmpDir + '/final.network', finalNetwork);
 			fs.writefile(tmpDir + '/final.dhcp', finalDhcp);
+
+			if (finalFirewall != null)
+				fs.writefile(tmpDir + '/final.firewall', finalFirewall);
 			fs.writefile(tmpDir + '/state', 'pending');
 			fs.writefile(tmpDir + '/deadline', sprintf('%d', deadline));
 			fs.writefile(tmpDir + '/timeout', sprintf('%d', timeout));
@@ -1285,7 +1354,7 @@ function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, applyFn
 
 			if (index(up, 'nm_dnsmasq_up') < 0 || !verifyFn()) {
 				let rb = run_txn_helper('rollback', id);
-				req.reply(fail('apply_failed', 'DHCP 运行状态验证失败，已回滚到修改前配置', {
+				req.reply(fail('apply_failed', `${label ?? 'DHCP'} 运行状态验证失败，已回滚到修改前配置`, {
 					rolled_back: index(rb, 'OK') >= 0,
 					revision: config_revision()
 				}));
@@ -1314,16 +1383,402 @@ function commit_dhcp_transaction(req, kind, target, rawNetwork, rawDhcp, applyFn
 		}
 		catch (e) {
 			run_cmd('rm -rf ' + shell_quote(tmpDir));
-			restore_own_files(rawNetwork, rawDhcp);
+			restore_own_files(rawNetwork, rawDhcp, rawFirewall);
 
 			if (exists(PENDING_DIR))
 				run_cmd('rm -rf ' + shell_quote(PENDING_DIR));
 
-			req.reply(fail('apply_failed', `应用 DHCP 地址预留失败并已恢复：${e}`,
+			req.reply(fail('apply_failed', `应用 ${label ?? 'DHCP 地址预留'} 失败并已恢复：${e}`,
 				{ rolled_back: true, revision: config_revision() }));
 		}
 
 		return null;
+}
+
+function parse_name_list(value) {
+	let out = [];
+	let tokens = split(trim(`${value ?? ''}`), ' ');
+
+	for (let token in tokens) {
+		for (let part in split(token, ',')) {
+			let p = trim(part);
+
+			if (p == '' || find_mac(out, p) || index(out, p) >= 0)
+				continue;
+
+			push(out, p);
+		}
+	}
+
+	return out;
+}
+
+function current_zone_map(fwCfg) {
+	return zone_of_network(fwCfg);
+}
+
+function bridge_names(netCfg) {
+	let map = {};
+
+	for (let k in netCfg) {
+		let sec = netCfg[k];
+
+		if (sec['.type'] == 'device' && sec.type == 'bridge' && type(sec.name) == 'string' && sec.name != '')
+			map[sec.name] = k;
+	}
+
+	return map;
+}
+
+function validate_bridge_change(a, netCfg, devData, section) {
+	let existing = null;
+	let name = '';
+
+	if (section != '') {
+		existing = netCfg[section];
+
+		if (!existing || existing['.type'] != 'device' || existing.type != 'bridge')
+			return fail('bridge_not_found', '网桥不存在');
+
+		name = existing.name ?? '';
+
+		if (a.name != null && a.name != '' && a.name != name)
+			return fail('bridge_rename_not_supported', '暂不支持修改已有网桥的名称');
+	}
+	else {
+		name = trim(`${a.name ?? ''}`);
+
+		if (match(name, /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$/) == null)
+			return fail('invalid_bridge_name', '网桥名称须为 1–15 个字母/数字/点/横线/下划线，且不能以符号开头');
+
+		if (name == 'lo' || name == 'eth0')
+			return fail('invalid_bridge_name', '网桥名称不可使用保留名 lo/eth0');
+
+		if (netCfg[name] != null || devData[name] != null)
+			return fail('bridge_name_exists', `名称 ${name} 已存在`);
+
+		for (let k in netCfg) {
+			let sec = netCfg[k];
+
+			if (sec['.type'] == 'device' && sec.name == name)
+				return fail('bridge_name_exists', `设备 ${name} 已存在`);
+		}
+	}
+
+	let ports = parse_name_list(a.ports ?? '');
+
+	if (length(ports) == 0)
+		return fail('bridge_ports_required', '网桥至少需要一个端口');
+
+	let otherPorts = {};
+	let ifaceDevice = {};
+
+	for (let k in netCfg) {
+		let sec = netCfg[k];
+
+		if (sec['.type'] == 'device' && sec.type == 'bridge' && k != section) {
+			for (let p in as_array(sec.ports))
+				otherPorts[p] = sec.name ?? k;
+		}
+
+		if (sec['.type'] == 'interface' && type(sec.device) == 'string')
+			ifaceDevice[sec.device] = k;
+	}
+
+	let bridgeNames = bridge_names(netCfg);
+
+	for (let port in ports) {
+		let d = devData[port];
+
+		if (d != null) {
+			if ((d.devtype != 'dsa' && d.devtype != 'ethernet') || port == 'eth0')
+				return fail('invalid_bridge_port', `端口 ${port} 不是可用的物理/以太端口`);
+		}
+		else if (fs.stat('/sys/class/net/' + port) == null || port == 'eth0'
+			|| bridgeNames[port] != null || match(port, /^phy[0-9]+-ap[0-9]+$/) != null) {
+			return fail('invalid_bridge_port', `端口 ${port} 不是可用的物理/以太端口`);
+		}
+
+		if (otherPorts[port] != null)
+			return fail('port_in_use', `端口 ${port} 已被网桥 ${otherPorts[port]} 使用`, { port: port });
+
+		if (ifaceDevice[port] != null)
+			return fail('port_in_use', `端口 ${port} 已被接口 ${ifaceDevice[port]} 直接使用`, { port: port });
+	}
+
+	let stp = a.stp == '1' || a.stp === true || a.stp == 'true';
+	let samePorts = existing != null && dns_array_equal(as_array(existing.ports), ports);
+	let oldStp = existing != null && (existing.stp == '1' || existing.stp === true);
+
+	return {
+		ok: true,
+		section: section,
+		name: name,
+		ports: ports,
+		stp: stp,
+		no_change: existing != null && samePorts && stp == oldStp
+	};
+}
+
+function validate_local_network_change(a, netCfg, dhcpCfg, rtMap, zones, zoneMap, section) {
+	let existing = null;
+	let name = '';
+
+	if (section != '') {
+		existing = netCfg[section];
+
+		if (!existing || existing['.type'] != 'interface')
+			return fail('interface_not_found', '网络接口不存在');
+
+		if (section == LAN || section == 'loopback' || section == 'wan' || section == 'wan6' || section == 'wan2'
+			|| (zoneMap[section] ?? '') == 'wan' || (existing.proto ?? '') != 'static')
+			return fail('interface_not_editable', '只能编辑额外的静态本地网络接口；主网络和 WAN 使用各自的编辑入口');
+
+		name = section;
+
+		if (a.name != null && a.name != '' && a.name != section)
+			return fail('interface_rename_not_supported', '暂不支持修改已有接口名称');
+	}
+	else {
+		name = trim(`${a.name ?? ''}`);
+
+		if (match(name, /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$/) == null)
+			return fail('invalid_interface_name', '接口名称须为 1–15 个字母/数字/点/横线/下划线，且不能以符号开头');
+
+		if (name == 'loopback' || name == 'lan' || name == 'wan' || name == 'wan6' || name == 'wan2'
+			|| netCfg[name] != null || dhcpCfg[name] != null)
+			return fail('interface_name_exists', `接口或 DHCP 配置名称 ${name} 已存在`);
+	}
+
+	let device = trim(`${a.device ?? ''}`);
+	let bridges = bridge_names(netCfg);
+
+	if (device == '' || bridges[device] == null)
+		return fail('invalid_device', '请选择一个已存在的网桥作为接口设备（可先在“网桥与端口”创建）');
+
+	for (let k in netCfg) {
+		if (k != section && netCfg[k]['.type'] == 'interface' && (netCfg[k].device ?? '') == device)
+			return fail('device_in_use', `网桥 ${device} 已被接口 ${k} 使用`, { conflict: k });
+	}
+
+	let sub = parse_cidr(a.ipaddr ?? '');
+
+	if (sub == null)
+		return fail('invalid_ipaddr', 'LAN 地址必须是 IPv4 CIDR，例如 192.168.120.1/24');
+
+	if (sub.prefix < 8 || sub.prefix > 29)
+		return fail('invalid_prefix', 'LAN 前缀长度须在 8–29 之间');
+
+	if (!is_rfc1918_subnet(sub))
+		return fail('invalid_subnet', '本地网络子网必须位于 RFC1918 私有地址范围');
+
+	if (sub.address == sub.network || sub.address == sub.broadcast)
+		return fail('invalid_ipaddr', 'LAN 地址不能是子网地址或广播地址');
+
+	let start = ipv4_to_int(a.dhcp_start ?? '');
+	let end = ipv4_to_int(a.dhcp_end ?? '');
+
+	if (start == null || end == null)
+		return fail('invalid_dhcp_range', 'DHCP 起始/结束地址必须是合法 IPv4 地址');
+
+	if (start > end)
+		return fail('invalid_dhcp_range', 'DHCP 起始地址不能大于结束地址');
+
+	if ((start & sub.mask) != sub.network || (end & sub.mask) != sub.network)
+		return fail('invalid_dhcp_range', 'DHCP 地址池必须完全位于新 LAN 子网内');
+
+	if (start == sub.network || start == sub.broadcast || end == sub.broadcast)
+		return fail('invalid_dhcp_range', 'DHCP 地址池不能包含子网地址或广播地址');
+
+	if (start <= sub.address && sub.address <= end)
+		return fail('dhcp_range_conflict', 'DHCP 地址池不能包含路由器 LAN 地址');
+
+	let limit = end - start + 1;
+
+	if (limit > 4096)
+		return fail('dhcp_range_too_large', 'DHCP 地址池最多 4096 个地址');
+
+	if (!valid_leasetime(a.leasetime))
+		return fail('invalid_leasetime', 'DHCP 租期格式无效');
+
+	for (let other in netCfg) {
+		if (other == name || netCfg[other]['.type'] != 'interface')
+			continue;
+
+		for (let val in as_array(netCfg[other].ipaddr)) {
+			let os = parse_cidr(val);
+
+			if (os != null && subnet_overlap(sub, os))
+				return fail('subnet_conflict', `新 LAN 子网与接口 ${other} 的地址 ${os.cidr} 重叠`, { conflict: other });
+		}
+	}
+
+	for (let other in rtMap) {
+		if (other == name)
+			continue;
+
+		for (let item in (rtMap[other]?.['ipv4-address'] ?? [])) {
+			let os = ipv4_range_of_status(item);
+
+			if (os != null && subnet_overlap(sub, os))
+				return fail('subnet_conflict', `新 LAN 子网与接口 ${other} 的运行地址 ${os.cidr} 重叠`, { conflict: other });
+		}
+	}
+
+	let oldDhcp = dhcpCfg[name] ?? null;
+	let curEnabled = oldDhcp == null ? true : oldDhcp.ignore != '1';
+	let newEnabled = curEnabled;
+
+	if (a.dhcp_enabled != null && a.dhcp_enabled != '') {
+		if (a.dhcp_enabled == '1' || a.dhcp_enabled == 'true' || a.dhcp_enabled === true)
+			newEnabled = true;
+		else if (a.dhcp_enabled == '0' || a.dhcp_enabled == 'false' || a.dhcp_enabled === false)
+			newEnabled = false;
+		else
+			return fail('invalid_dhcp_enabled', 'DHCPv4 开关必须是 1 或 0');
+	}
+
+	let curDns = dhcp_dns_list(oldDhcp);
+	let newDns = curDns;
+	let dnsChanged = a.dns_changed === true || a.dns_changed == 1 || a.dns_changed == '1';
+
+	if (dnsChanged) {
+		let dres = parse_dns_input(a.dns ?? '');
+
+		if (!dres.ok)
+			return dres;
+
+		newDns = dres.list;
+	}
+
+	let zone = trim(`${a.zone ?? ''}`);
+
+	if (zone != '') {
+		let found = false;
+
+		for (let z in zones)
+			if (z.name == zone)
+				found = true;
+
+		if (!found)
+			return fail('invalid_zone', `防火墙区域 ${zone} 不存在`);
+	}
+
+	let oldZone = zoneMap[name] ?? '';
+	let startOffset = start - sub.network;
+	let noChange = existing != null && (existing.device ?? '') == device
+		&& (cidr_of_lan(existing, existing.netmask)?.cidr ?? '') == sub.cidr
+		&& (dhcp_effective(oldDhcp ?? {})).start == startOffset
+		&& (dhcp_effective(oldDhcp ?? {})).limit == limit
+		&& (dhcp_effective(oldDhcp ?? {})).leasetime == a.leasetime
+		&& curEnabled == newEnabled && dns_array_equal(curDns, newDns) && oldZone == zone;
+
+	return {
+		ok: true,
+		section: section,
+		name: name,
+		device: device,
+		ipaddr: sub.cidr,
+		dhcp_start_offset: startOffset,
+		dhcp_limit: limit,
+		leasetime: a.leasetime,
+		dhcp_start_ip: int_to_ipv4(start),
+		dhcp_end_ip: int_to_ipv4(end),
+		dhcp_enabled: newEnabled,
+		dhcp_dns: newDns,
+		dhcp_options: dhcp_compile_options(oldDhcp, newDns),
+		zone: zone,
+		old_zone: oldZone,
+		no_change: noChange
+	};
+}
+
+function apply_zone_membership(name, targetZone) {
+	let stage = 'read';
+
+	try {
+		let fw = read_config('firewall');
+		let f = uci.cursor();
+
+		if (!f.load('firewall'))
+			die('无法读取 firewall 配置');
+
+		for (let k in fw) {
+			let sec = fw[k];
+
+			if (sec['.type'] != 'zone')
+				continue;
+
+			stage = `zone ${sec.name ?? k}`;
+			let has = index(as_array(sec.network), name) >= 0;
+
+			if (sec.name == targetZone) {
+				if (!has)
+					f.list_append('firewall', k, 'network', name);
+			}
+			else if (has) {
+				f.list_remove('firewall', k, 'network', name);
+			}
+		}
+
+		stage = 'commit';
+		if (!f.commit('firewall'))
+			die('提交 firewall 配置失败');
+	}
+	catch (e) {
+		die(`设置防火墙区域成员失败（${stage}）：${e}`);
+	}
+}
+
+function apply_local_network_uci(plan, creating) {
+	let c = uci.cursor();
+
+	if (!c.load('network'))
+		die('无法读取 network 配置');
+
+	if (creating)
+		c.set('network', plan.name, 'interface');
+
+	c.set('network', plan.name, 'device', plan.device);
+	c.set('network', plan.name, 'proto', 'static');
+	c.set('network', plan.name, 'ipaddr', plan.ipaddr);
+	c.delete('network', plan.name, 'netmask');
+	c.delete('network', plan.name, 'gateway');
+
+	if (!c.commit('network'))
+		die('提交 network 配置失败');
+
+	let d = uci.cursor();
+
+	if (!d.load('dhcp'))
+		die('无法读取 dhcp 配置');
+
+	if (d.get_all('dhcp', plan.name) == null) {
+		d.set('dhcp', plan.name, 'dhcp');
+		d.set('dhcp', plan.name, 'interface', plan.name);
+		d.set('dhcp', plan.name, 'dhcpv4', 'server');
+		d.set('dhcp', plan.name, 'ra', 'disabled');
+	}
+
+	d.set('dhcp', plan.name, 'interface', plan.name);
+	d.set('dhcp', plan.name, 'start', plan.dhcp_start_offset);
+	d.set('dhcp', plan.name, 'limit', plan.dhcp_limit);
+	d.set('dhcp', plan.name, 'leasetime', plan.leasetime);
+
+	if (plan.dhcp_enabled)
+		d.delete('dhcp', plan.name, 'ignore');
+	else
+		d.set('dhcp', plan.name, 'ignore', '1');
+
+	d.delete('dhcp', plan.name, 'dhcp_option');
+
+	for (let opt in plan.dhcp_options)
+		d.list_append('dhcp', plan.name, 'dhcp_option', opt);
+
+	if (!d.commit('dhcp'))
+		die('提交 dhcp 配置失败');
+
+	apply_zone_membership(plan.name, plan.zone);
 }
 
 const methods = {
@@ -1738,7 +2193,7 @@ const methods = {
 				while (sid == null) {
 					let candidate = sprintf('nmhost_%d_%d', time(), ++seq);
 
-					if (cursor.get('dhcp', candidate) == null)
+					if (cursor.get_all('dhcp', candidate) == null)
 						sid = candidate;
 				}
 			}
@@ -1776,7 +2231,7 @@ const methods = {
 					&& dns_array_equal(as_array(got.mac), plan.macs) && (got.name ?? '') == plan.name;
 			};
 
-			return commit_dhcp_transaction(req, 'reservation', plan.ip, rawNetwork, rawDhcp, applyFn, verifyFn);
+			return commit_dhcp_transaction(req, 'reservation', plan.ip, rawNetwork, rawDhcp, null, applyFn, verifyFn, 'DHCP 地址预留');
 		}
 	},
 
@@ -1833,7 +2288,199 @@ const methods = {
 				return read_config('dhcp')[sid] == null;
 			};
 
-			return commit_dhcp_transaction(req, 'reservation', label, rawNetwork, rawDhcp, applyFn, verifyFn);
+			return commit_dhcp_transaction(req, 'reservation', label, rawNetwork, rawDhcp, null, applyFn, verifyFn, 'DHCP 地址预留');
+		}
+	},
+
+	save_bridge: {
+		args: { section: '', base_revision: '', name: '', ports: '', stp: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary();
+
+			if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision();
+			if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+
+			let netCfg = read_config('network');
+			let dhcpCfg = read_config('dhcp');
+			let devData = ubus_json('network.device status') ?? {};
+			let plan = validate_bridge_change(a, netCfg, devData, a.section ?? '');
+
+			if (!plan.ok) { req.reply(plan); return null; }
+			if (plan.no_change) { req.reply(fail('no_change', '网桥配置没有变化')); return null; }
+
+			let rawNetwork = read_text(NETWORK_FILE);
+			let rawDhcp = read_text(DHCP_FILE);
+			if (rawNetwork == null || rawDhcp == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp 配置')); return null; }
+
+			let creating = (a.section ?? '') == '';
+			let sid = a.section ?? '';
+
+			if (creating) {
+				let cursor = uci.cursor();
+				let seq = 0;
+				sid = null;
+				while (sid == null) {
+					let candidate = sprintf('nmbridge_%d_%d', time(), ++seq);
+					if (cursor.get_all('network', candidate) == null) sid = candidate;
+				}
+			}
+
+			let finalSection = sid;
+			let planSection = a.section ?? '';
+			let applyFn = function() {
+				let c = uci.cursor();
+				if (!c.load('network')) die('无法读取 network 配置');
+				if (creating) c.set('network', finalSection, 'device');
+				c.set('network', finalSection, 'type', 'bridge');
+				c.set('network', finalSection, 'name', plan.name);
+				c.delete('network', finalSection, 'ports');
+				for (let p in plan.ports) c.list_append('network', finalSection, 'ports', p);
+				if (plan.stp) c.set('network', finalSection, 'stp', '1'); else c.delete('network', finalSection, 'stp');
+				if (!c.commit('network')) die('提交 network 配置失败');
+			};
+			let verifyFn = function() {
+				let got = read_config('network')[finalSection];
+				return got != null && got['.type'] == 'device' && got.type == 'bridge'
+					&& got.name == plan.name && dns_array_equal(as_array(got.ports), plan.ports)
+					&& ((got.stp == '1' || got.stp === true) == plan.stp);
+			};
+
+			return commit_dhcp_transaction(req, 'bridge', plan.name, rawNetwork, rawDhcp, null, applyFn, verifyFn, '网桥');
+		}
+	},
+
+	delete_bridge: {
+		args: { section: '', base_revision: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary();
+			if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision();
+			if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+
+			let netCfg = read_config('network');
+			let sec = netCfg[a.section ?? ''];
+			if (!sec || sec['.type'] != 'device' || sec.type != 'bridge') { req.reply(fail('bridge_not_found', '网桥不存在')); return null; }
+
+			let users = [];
+			for (let k in netCfg)
+				if (netCfg[k]['.type'] == 'interface' && (netCfg[k].device ?? '') == sec.name)
+					push(users, k);
+			if (length(users) > 0) {
+				req.reply(fail('bridge_in_use', `网桥 ${sec.name} 正被接口 ${join(', ', users)} 使用`, { users: users }));
+				return null;
+			}
+
+			let rawNetwork = read_text(NETWORK_FILE);
+			let rawDhcp = read_text(DHCP_FILE);
+			if (rawNetwork == null || rawDhcp == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp 配置')); return null; }
+			let sid = a.section;
+			let applyFn = function() {
+				let c = uci.cursor();
+				if (!c.load('network')) die('无法读取 network 配置');
+				c.delete('network', sid);
+				if (!c.commit('network')) die('提交 network 配置失败');
+			};
+			let verifyFn = function() { return read_config('network')[sid] == null; };
+			return commit_dhcp_transaction(req, 'bridge', sec.name ?? sid, rawNetwork, rawDhcp, null, applyFn, verifyFn, '网桥');
+		}
+	},
+
+	save_local_network: {
+		args: {
+			section: '', base_revision: '', name: '', device: '', ipaddr: '',
+			dhcp_start: '', dhcp_end: '', leasetime: '', dhcp_enabled: '', dns: '',
+			dns_changed: false, zone: '', timeout: 0
+		},
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary();
+			if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision();
+			if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+
+			let netCfg = read_config('network');
+			let dhcpCfg = read_config('dhcp');
+			let fwCfg = read_config('firewall');
+			let rt = runtime_interfaces();
+			let zones = [];
+			for (let k in fwCfg) if (fwCfg[k]['.type'] == 'zone' && type(fwCfg[k].name) == 'string')
+				push(zones, { name: fwCfg[k].name });
+			let zoneMap = zone_of_network(fwCfg);
+			let plan = validate_local_network_change(a, netCfg, dhcpCfg, rt.map, zones, zoneMap, a.section ?? '');
+
+			if (!plan.ok) { req.reply(plan); return null; }
+			if (plan.no_change) { req.reply(fail('no_change', '网络接口配置没有变化')); return null; }
+
+			let rawNetwork = read_text(NETWORK_FILE);
+			let rawDhcp = read_text(DHCP_FILE);
+			let rawFirewall = read_text(FIREWALL_FILE);
+			if (rawNetwork == null || rawDhcp == null || rawFirewall == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp/firewall 配置')); return null; }
+
+			let creating = (a.section ?? '') == '';
+			let name = plan.name;
+			let applyFn = function() { apply_local_network_uci(plan, creating); };
+			let verifyFn = function() {
+				let nc = read_config('network')[name];
+				let dc = read_config('dhcp')[name];
+				return nc != null && nc['.type'] == 'interface' && (nc.device ?? '') == plan.device
+					&& (nc.proto ?? '') == 'static' && (cidr_of_lan(nc, nc.netmask)?.cidr ?? '') == plan.ipaddr
+					&& dc != null && dc['.type'] == 'dhcp' && (dc.ignore != '1') == plan.dhcp_enabled;
+			};
+
+			return commit_dhcp_transaction(req, 'local_network', name, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, '本地网络接口');
+		}
+	},
+
+	delete_local_network: {
+		args: { section: '', base_revision: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary();
+			if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision();
+			if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+
+			let section = a.section ?? '';
+			let netCfg = read_config('network');
+			let sec = netCfg[section];
+			let fwCfg = read_config('firewall');
+			let zoneMap = zone_of_network(fwCfg);
+			if (!sec || sec['.type'] != 'interface') { req.reply(fail('interface_not_found', '网络接口不存在')); return null; }
+			if (section == LAN || section == 'loopback' || section == 'wan' || section == 'wan6' || section == 'wan2'
+				|| (zoneMap[section] ?? '') == 'wan' || (sec.proto ?? '') != 'static')
+				{ req.reply(fail('interface_not_editable', '不能删除主网络、WAN 或非静态本地接口')); return null; }
+
+			let wl = read_config('wireless');
+			let usedBy = [];
+			for (let k in wl)
+				if (wl[k]['.type'] == 'wifi-iface' && index(as_array(wl[k].network), section) >= 0)
+					push(usedBy, k);
+			if (length(usedBy) > 0) { req.reply(fail('interface_in_use_by_wifi', `接口 ${section} 被 Wi-Fi SSID 使用`, { ssids: usedBy })); return null; }
+
+			let rawNetwork = read_text(NETWORK_FILE);
+			let rawDhcp = read_text(DHCP_FILE);
+			let rawFirewall = read_text(FIREWALL_FILE);
+			if (rawNetwork == null || rawDhcp == null || rawFirewall == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp/firewall 配置')); return null; }
+
+			let applyFn = function() {
+				let c = uci.cursor();
+				if (!c.load('network')) die('无法读取 network 配置');
+				c.delete('network', section);
+				if (!c.commit('network')) die('提交 network 配置失败');
+				let d = uci.cursor();
+				if (!d.load('dhcp')) die('无法读取 dhcp 配置');
+				let got = d.get_all('dhcp', section);
+				if (got != null && got['.type'] == 'dhcp') {
+					d.delete('dhcp', section);
+					if (!d.commit('dhcp')) die('提交 dhcp 配置失败');
+				}
+				apply_zone_membership(section, '');
+			};
+			let verifyFn = function() { return read_config('network')[section] == null; };
+			return commit_dhcp_transaction(req, 'local_network', section, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, '本地网络接口');
 		}
 	},
 
