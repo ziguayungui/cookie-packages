@@ -389,8 +389,17 @@ function timeout_from_arg(value) {
 // ---- Read model ---------------------------------------------------------
 
 function runtime_interfaces() {
-	let dump = ubus_json('network.interface dump');
-	let list = dump?.interface;
+	let list = null;
+
+	/* netifd may be momentarily rebuilding its dump while reloading after a
+	 * just-confirmed transaction or config restore; retry briefly before
+	 * degrading the page to the runtime-unavailable state. */
+	for (let i = 0; i < 3; i++) {
+		let dump = ubus_json('network.interface dump');
+		list = dump?.interface;
+		if (type(list) == 'array') break;
+		run_cmd('sleep 1');
+	}
 
 	if (type(list) != 'array')
 		return { ok: false, error: 'network.interface dump 不可用', list: [], map: {} };
@@ -745,6 +754,16 @@ function build_doh_config(url, bootstrap) {
 		+ "\toption listen_port '5053'\n";
 }
 
+function runtime_devices() {
+	for (let i = 0; i < 3; i++) {
+		let d = ubus_json('network.device status');
+		if (type(d) == 'object')
+			return d;
+		run_cmd('sleep 1');
+	}
+	return {};
+}
+
 function build_overview() {
 	let netCfg = read_config('network');
 	let dhcpCfg = read_config('dhcp');
@@ -752,7 +771,7 @@ function build_overview() {
 	let wirelessUsage = wifi_usage_by_network();
 	let zones = zone_of_network(fwCfg);
 	let rt = runtime_interfaces();
-	let devData = ubus_json('network.device status') ?? {};
+	let devData = runtime_devices();
 	let ifaces = interface_sections(netCfg);
 	let runtimeMap = rt.map ?? {};
 	let lanCfg = ifaces[LAN] ?? null;

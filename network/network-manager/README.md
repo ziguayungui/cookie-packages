@@ -4,11 +4,11 @@ Standalone OpenWrt network management backend, independent from `wifi-manager`. 
 
 ## Package
 
-- `network-manager` 0.1.0-r27 (`noarch`)
+- `network-manager` 0.1.0-r29 (`noarch`)
 - Depends: `rpcd`, `rpcd-mod-ucode`, `ucode-mod-uci`, `ucode-mod-fs`, `ucode-mod-digest`
 - Install path: `network/network-manager` in `cookie-packages`
 
-## Implemented slices (0.1.0-r27)
+## Implemented slices (0.1.0-r29)
 
 Read-only:
 
@@ -107,7 +107,7 @@ Offline suite 87 passing (adds bridges/zones, bridge validation, local-network v
 - Still to come in v2: port role/VLAN UI, firewall zones/port-forwarding/DMZ, upstream DNS/DoH, external-change conflict protection, multi-WAN priority, plus full UI screenshot/verification after final polish.
 
 
-## v2 completion (r27/r13, 2026-12-22)
+## v2 completion (r29/r13, 2026-12-22)
 
 The remaining network v2 capabilities are implemented and on-device verified:
 
@@ -129,3 +129,5 @@ Offline tests: **137 passed** (adds firewall zone/redirect/DMZ validation, DNS m
 - Final baseline after restoring original network/dhcp/firewall/https-dns-proxy files: hashes `ac9c…/7366…/ea52…`, DoH service disabled and not running, task null, conflict cleared. WiFi packages unchanged.
 
 Known boundaries: DoH requires `https-dns-proxy` from the package feed; DNS custom/bootstrap fields accept IPv4 only; VLAN is a port 802.1Q sub-interface, not bridge-vlan filtering/switch port VLAN trunking; firewall rules and forwarding policies are not individually editable; DMZ is IPv4 all-ports; multi-WAN is metric-based default route priority, not policy routing/load balancing; external conflict leaves live config untouched (a LAN-IP trial alias may remain until manual restore) and UI only warns/clears the notice.
+
+- Robustness: overview retries `network.interface dump` and `network.device status` briefly (3 attempts) when netifd is momentarily rebuilding after reload; prevents transient “网络运行状态不可用”/empty port ownership on first page load. Verified on target after installing r29: all six tabs render, zero page errors, final screenshot shows runtime status/populated bridges and port roles.
