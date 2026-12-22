@@ -419,6 +419,7 @@ function interface_summary(name, cfg, rt) {
 		ipv4: ipv4,
 		gateway: gateway,
 		dns: rt?.['dns-server'] ?? [],
+		ipv6: map(rt?.['ipv6-address'] ?? [], a => `${a.address}/${a.prefix ?? a.mask ?? 128}`),
 		config_ipaddr: sub?.cidr ?? as_array(cfg.ipaddr)[0] ?? null,
 		config_gateway: cfg.gateway ?? null,
 		config_dns: as_array(cfg.dns),
@@ -485,6 +486,12 @@ function build_lan_view(cfg, dhcp_cfg, rt, usage, bridge) {
 			leasetime: dhcp.leasetime,
 			start_addr: dhcp.start_addr ?? null,
 			end_addr: dhcp.end_addr ?? null
+		},
+		ipv6: {
+			enabled: cfg.ip6assign != null && cfg.ip6assign != '',
+			prefix_len: int(cfg.ip6assign ?? 0) || null,
+			ra: (d.ra ?? 'disabled') != 'disabled',
+			dhcpv6: (d.dhcpv6 ?? 'disabled') != 'disabled'
 		},
 		ssids: usage[LAN] ?? [],
 		bridge_members: bridge?.['bridge-members'] ?? []
@@ -683,6 +690,14 @@ function build_overview() {
 
 		for (let a in (runtimeMap[LAN]?.['ipv4-address'] ?? []))
 			push(lan.runtime_ipv4, `${a.address}/${a.mask}`);
+
+		lan.runtime_ipv6 = [];
+
+		for (let a in (runtimeMap[LAN]?.['ipv6-address'] ?? []))
+			push(lan.runtime_ipv6, `${a.address}/${a.prefix ?? a.mask ?? 128}`);
+
+		for (let a in (runtimeMap[LAN]?.['ipv6-prefix-assignment'] ?? []))
+			push(lan.runtime_ipv6, `${a.address}/${a.mask ?? 64}`);
 	}
 
 	// Local networks: non-WAN interface sections. The first slice only edits
@@ -2481,6 +2496,88 @@ const methods = {
 			};
 			let verifyFn = function() { return read_config('network')[section] == null; };
 			return commit_dhcp_transaction(req, 'local_network', section, rawNetwork, rawDhcp, rawFirewall, applyFn, verifyFn, '本地网络接口');
+		}
+	},
+
+	/* LAN IPv6 service switches: prefix assignment, RA and DHCPv6. */
+	update_lan_ipv6: {
+		args: { base_revision: '', enabled: '', prefix_len: '', ra: '', dhcpv6: '', timeout: 0 },
+		call: function(req) {
+			let a = req.args;
+			let task = pending_summary();
+			if (task != null) { req.reply(fail('busy', '已有网络配置任务正在执行', { task: task })); return null; }
+			let rev = config_revision();
+			if (a.base_revision != rev) { req.reply(fail('conflict', '网络配置已被其他操作修改，请刷新后重试', { revision: rev })); return null; }
+
+			let netCfg = read_config('network');
+			let dhcpCfg = read_config('dhcp');
+			let lan = netCfg[LAN];
+			let dsec = dhcpCfg[LAN];
+			if (!lan || lan['.type'] != 'interface' || !dsec || dsec['.type'] != 'dhcp') {
+				req.reply(fail('unsupported', '找不到主网络 lan 或其 DHCP 配置'));
+				return null;
+			}
+
+			let wantEnabled = a.enabled == '1' || a.enabled === true || a.enabled == 'true';
+			let curEnabled = lan.ip6assign != null && lan.ip6assign != '';
+			let curPrefix = int(lan.ip6assign ?? 0);
+			let curRa = (dsec.ra ?? 'disabled') != 'disabled';
+			let curDhcp6 = (dsec.dhcpv6 ?? 'disabled') != 'disabled';
+			let prefix = curPrefix;
+			let wantRa = curRa;
+			let wantDhcp6 = curDhcp6;
+
+			if (a.enabled != null && a.enabled != '') {
+				if (a.enabled == '1' || a.enabled === true || a.enabled == 'true') wantEnabled = true;
+				else if (a.enabled == '0' || a.enabled === false || a.enabled == 'false') wantEnabled = false;
+				else { req.reply(fail('invalid_ipv6_enabled', 'IPv6 开关必须是 1 或 0')); return null; }
+			}
+
+			if (wantEnabled) {
+				prefix = int(a.prefix_len);
+
+				if (a.prefix_len == null || a.prefix_len == '' || prefix < 1 || prefix > 128) {
+					req.reply(fail('invalid_ipv6_prefix', 'IPv6 前缀长度须在 1–128 之间'));
+					return null;
+				}
+
+				if (a.ra != null && a.ra != '') wantRa = a.ra == '1' || a.ra === true || a.ra == 'true';
+				if (a.dhcpv6 != null && a.dhcpv6 != '') wantDhcp6 = a.dhcpv6 == '1' || a.dhcpv6 === true || a.dhcpv6 == 'true';
+			}
+			else {
+				wantRa = false;
+				wantDhcp6 = false;
+			}
+
+			let noChange = curEnabled == wantEnabled
+				&& (!wantEnabled || (curPrefix == prefix && curRa == wantRa && curDhcp6 == wantDhcp6));
+			if (noChange) { req.reply(fail('no_change', 'IPv6 配置没有变化')); return null; }
+
+			let rawNetwork = read_text(NETWORK_FILE);
+			let rawDhcp = read_text(DHCP_FILE);
+			if (rawNetwork == null || rawDhcp == null) { req.reply(fail('config_unreadable', '无法读取 network/dhcp 配置')); return null; }
+
+			let applyFn = function() {
+				let c = uci.cursor();
+				if (!c.load('network')) die('无法读取 network 配置');
+				if (wantEnabled) c.set('network', LAN, 'ip6assign', `${prefix}`); else c.delete('network', LAN, 'ip6assign');
+				if (!c.commit('network')) die('提交 network 配置失败');
+				let d = uci.cursor();
+				if (!d.load('dhcp')) die('无法读取 dhcp 配置');
+				d.set('dhcp', LAN, 'ra', wantRa ? 'server' : 'disabled');
+				d.set('dhcp', LAN, 'dhcpv6', wantDhcp6 ? 'server' : 'disabled');
+				if (!d.commit('dhcp')) die('提交 dhcp 配置失败');
+			};
+			let verifyFn = function() {
+				let nc = read_config('network')[LAN];
+				let dc = read_config('dhcp')[LAN];
+				let gotPrefix = int(nc?.ip6assign ?? 0);
+				return (nc != null) && (wantEnabled ? gotPrefix == prefix : (nc.ip6assign == null || nc.ip6assign == ''))
+					&& (dc?.ra ?? 'disabled') == (wantRa ? 'server' : 'disabled')
+					&& (dc?.dhcpv6 ?? 'disabled') == (wantDhcp6 ? 'server' : 'disabled');
+			};
+
+			return commit_dhcp_transaction(req, 'ipv6', LAN, rawNetwork, rawDhcp, null, applyFn, verifyFn, 'IPv6 配置');
 		}
 	},
 

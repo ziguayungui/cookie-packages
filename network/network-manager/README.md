@@ -4,11 +4,11 @@ Standalone OpenWrt network management backend, independent from `wifi-manager`. 
 
 ## Package
 
-- `network-manager` 0.1.0-r10 (`noarch`)
+- `network-manager` 0.1.0-r15 (`noarch`)
 - Depends: `rpcd`, `rpcd-mod-ucode`, `ucode-mod-uci`, `ucode-mod-fs`, `ucode-mod-digest`
 - Install path: `network/network-manager` in `cookie-packages`
 
-## Implemented slices (0.1.0-r10)
+## Implemented slices (0.1.0-r15)
 
 Read-only:
 
@@ -55,7 +55,7 @@ Known limits: external writes from LuCI/SSH during a pending window are only det
 UCODE=/path/to/ucode sh network/network-manager/tests/run.sh
 ```
 
-64 offline checks pass: overview LAN/DHCP defaults/SSIDs/runtime addresses, 3 WAN entries, port ownership, runtime-unavailable degradation, and validation errors (revision, CIDR, prefix, public subnet, DHCP range/gateway conflicts, WAN overlap, lease, no-change). Mock UCI is read-only, so the valid update path is deliberately expected to fail safely there; actual apply/confirm/rollback is validated on the device.
+87 offline checks pass: overview LAN/DHCP defaults/SSIDs/runtime addresses, 3 WAN entries, port ownership, runtime-unavailable degradation, and validation errors (revision, CIDR, prefix, public subnet, DHCP range/gateway conflicts, WAN overlap, lease, no-change). Mock UCI is read-only, so the valid update path is deliberately expected to fail safely there; actual apply/confirm/rollback is validated on the device.
 
 ## On-device verification (2026-12-21)
 
@@ -87,3 +87,21 @@ Produces `network-manager-0.1.0-r7.apk`. The LuCI frontend is `luci-app-network-
 Offline suite: **64 passing** (adds DHCP switch/DNS validation, reservation overview, MAC/IP/name/duplicate validation, no-change, delete-not-found and safe write-path failure in mock).
 
 On-device verification (2026-12-22, original backup then restored): baseline overview showed DHCP enabled, DNS `[]`, one real lease `192.168.105.172` for the test host; disabled DHCPv4 + set DNS `1.1.1.1,8.8.8.8` → pending → confirm; re-enabled + cleared DNS → confirm; added reservation `02:aa:bb:cc:dd:ee` at `192.168.105.60`, duplicate MAC rejected, updated to `192.168.105.61` and name `unit-test2`, deleted it; UI verified the new sections, dialog fields, add/confirm and delete/confirm flows; final task null. Restored original network/dhcp/firewall hashes (ac9c…/7366…/ea52…). Not verified: actual client obtaining the reserved address or DHCPv4-disabled renewal (configuration/API/UI validated).
+
+
+## v2 first stage (r15/r7, 2026-12-22)
+
+Addresses the feedback that the page was too tool-like and lacked interface/bridge editing:
+
+- **New overview data**: `bridges[]` (section, name, configured ports, runtime members, STP, used_by) and `zones[]` (firewall zone names/networks); additional local networks expose zone, editable, DHCP settings; IPv6 configuration (`lan.ipv6`: enabled/prefix_len/ra/dhcpv6), runtime IPv6, WAN IPv6 addresses.
+- **Network interface CRUD**: `save_local_network {section?, base_revision, name, device, ipaddr, dhcp_start, dhcp_end, leasetime, dhcp_enabled, dns, dns_changed, zone}` and `delete_local_network {section, base_revision}`. Extra local static interfaces are named UCI interface + DHCP sections; require an existing bridge not used by another interface, unique IPv4 subnet, DHCP pool validation, optional zone membership update; deleting removes interface/DHCP/zone membership and refuses main LAN/WAN or Wi-Fi-used interfaces. Firewall config is now included in `before.firewall`/`final.firewall` snapshots when a transaction touches it, and in config_revision.
+- **Bridge CRUD**: `save_bridge {section?, base_revision, name, ports, stp}` and `delete_bridge {section, base_revision}`. Existing `br-lan` can be edited (e.g. free ports); create named bridge (1–15 chars) from physical ports that are not in another bridge or directly used by an interface (e.g. lan1/WAN2 rejected). `bridge_in_use` prevents deleting a bridge still assigned to an interface. Physical ports unlisted by netifd after leaving a bridge are recognized via sysfs `/sys/class/net/<port>`.
+- **IPv6**: `update_lan_ipv6 {base_revision, enabled, prefix_len, ra, dhcpv6}` controls LAN `ip6assign`, `dhcp.lan.ra`, `dhcp.lan.dhcpv6`; disables all three when IPv6 is off. WAN6 state remains read-only.
+- All new write methods use the durable pending/watchdog/confirm/rollback path (kinds `bridge`, `local_network`, `ipv6`); the existing WiFi/local/WAN/DHCP APIs remain.
+
+Offline suite 87 passing (adds bridges/zones, bridge validation, local-network validation, IPv6 defaults/validation). Real-device (2026-12-22) verification:
+
+- Started from baseline; edited `br-lan` ports to drop `lan6`; created `br-extra` with lan6; created local network `net2` on br-extra with 192.168.120.1/24, DHCP 100–199, zone lan; edited net2 to 192.168.121.1/24; deleted net2, deleted br-extra, restored br-lan ports. All applied via pending→confirm.
+- IPv6: lane prefix 60→64 + DHCPv6 enabled; disabled IPv6 completely (ip6assign/ra/dhcpv6 removed/disabled); restored original prefix60/ra server/dhcpv6 disabled.
+- UI r7: tabs (本地网络/WAN 上网/IPv6/网桥与端口), top quick “编辑主网络”, visible local network edit controls, add/edit/delete local network and bridge dialogs, IPv6 tab with WAN6 read-only status and LAN IPv6 switches. Real UI checks: tab switching, dialogs open (no page errors), creation/deletion APIs; screenshots stored.
+- Still to come in v2: port role/VLAN UI, firewall zones/port-forwarding/DMZ, upstream DNS/DoH, external-change conflict protection, multi-WAN priority, plus full UI screenshot/verification after final polish.

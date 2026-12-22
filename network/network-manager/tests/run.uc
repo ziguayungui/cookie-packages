@@ -225,5 +225,20 @@ ok(ln.code == 'interface_not_editable', '拒绝删除主网络接口');
 ln = invoke('delete_local_network', { section: 'missing', base_revision: o.revision }).value;
 ok(ln.code == 'interface_not_found', '拒绝删除不存在的网络接口');
 
+printf('\n[IPv6]\n');
+ok(o.lan.ipv6 && o.lan.ipv6.enabled == true && o.lan.ipv6.prefix_len == 60 && o.lan.ipv6.ra == true && o.lan.ipv6.dhcpv6 == false, 'overview 返回 LAN IPv6 配置默认值');
+let v6 = invoke('update_lan_ipv6', { base_revision: 'bad', enabled: '1', prefix_len: '60', ra: '1', dhcpv6: '0' }).value;
+ok(v6.code == 'conflict', 'IPv6 拒绝过期 revision');
+v6 = invoke('update_lan_ipv6', { base_revision: o.revision, enabled: 'x', prefix_len: '60', ra: '1', dhcpv6: '0' }).value;
+ok(v6.code == 'invalid_ipv6_enabled', '拒绝非法 IPv6 开关');
+v6 = invoke('update_lan_ipv6', { base_revision: o.revision, enabled: '1', prefix_len: '0', ra: '1', dhcpv6: '0' }).value;
+ok(v6.code == 'invalid_ipv6_prefix', '拒绝非法 IPv6 前缀长度');
+v6 = invoke('update_lan_ipv6', { base_revision: o.revision, enabled: '1', prefix_len: '60', ra: '1', dhcpv6: '0' }).value;
+ok(v6.code == 'no_change', '相同 IPv6 配置检测无变化');
+v6 = invoke('update_lan_ipv6', { base_revision: o.revision, enabled: '1', prefix_len: '64', ra: '1', dhcpv6: '1' }).value;
+ok(v6.ok == false && v6.code == 'apply_failed', '离线桩中有效 IPv6 修改进入写路径后安全失败');
+v6 = invoke('update_lan_ipv6', { base_revision: o.revision, enabled: '0', prefix_len: '60', ra: '1', dhcpv6: '1' }).value;
+ok(v6.ok == false && v6.code == 'apply_failed', '离线桩中关闭 IPv6 进入写路径后安全失败');
+
 printf('\n结果：%d 通过，%d 失败\n', passes, fails);
 exit(fails == 0 ? 0 : 1);
