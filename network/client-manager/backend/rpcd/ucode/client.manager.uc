@@ -40,39 +40,112 @@ function save(a) {
 }
 
 function candidate(name) {
-	if (match(name, /^(iphone-[0-9]{1,2}(-(pro(-max)?|plus|mini))?|pixel-[0-9]{1,2}a?(-pro)?|galaxy-[samz][0-9]{1,3}(-(ultra|plus|fe))?|redmi-note-[0-9]{1,2}(-pro)?)$/i))
-		return replace(name, /-/g, ' ');
+	let n = replace(name, /[ _]+/g, '-');
+	if (match(n, /^(iphone-?([0-9]{1,2}|se|xr?|xs)(-(pro(-max)?|plus|mini|max))?|pixel-?[0-9]{1,2}a?(-pro)?(-xl)?|galaxy-((tab-)?[sam][0-9]{1,3}|z-(fold|flip)-?[0-9])(-(ultra|plus|fe))?|redmi-(note-)?[0-9]{1,2}[ac]?(-pro)?|oneplus-?[0-9]{1,2}r?|xiaomi-[0-9]{1,2}(-pro|-ultra)?|ipad-(pro|air|mini)(-[0-9]+)?|macbook-(air|pro)(-m[1-9])?|ps[345]|playstation-?[345]|xbox-series-[xs]|nintendo-switch(-oled|-lite)?)$/i))
+		return replace(n, /-/g, ' ');
 	return '';
 }
 
-function identify(rows, warnings) {
-	let needed = {};
-	for (let m, c in rows) {
-		let prefix = uc(replace(substr(m, 0, 8), /:/g, ''));
-		if (!c.manufacturer && !(hex(prefix) & 0x020000) && !(prefix in vendors)) needed[prefix] = true;
-	}
-	if (length(needed)) {
-		let file = fs.open(oui, 'r');
-		if (!file) push(warnings, '本地厂商库不可用');
-		else {
-			let line;
-			while (length(needed) && (line = file.read('line'))) {
-				let prefix = substr(line, 0, 6);
-				if (needed[prefix]) {
-					vendors[prefix] = trim(substr(line, 7));
-					delete needed[prefix];
-				}
-			}
-			file.close();
-			for (let prefix in needed) vendors[prefix] = '';
+function deviceType(value) {
+	let n = lc(replace(trim(value), /[ _]+/g, '-'));
+	if (match(n, /^(ipad|galaxy-tab|pixel-tablet|matepad|平板)(-|$)/)) return '平板';
+	if (match(n, /^(iphone[0-9]*|galaxy-([sam][0-9]+|z-(fold|flip)[0-9]*)|pixel-?[0-9]+a?|redmi-(note-?)?[0-9]+[ac]?|oneplus-?[0-9]+r?|xiaomi-[0-9]+|手机)(-|$)/)) return '手机';
+	if (match(n, /^(smart-?tv|android-?tv|apple-?tv|mi-?tv|bravia|电视)(-|$)/)) return '电视';
+	if (match(n, /^(desktop|laptop|macbook|imac|mac-mini|thinkpad|电脑|笔记本)(-|$)/)) return '电脑';
+	if (match(n, /^(nas|diskstation|synology-ds[0-9]+[a-z+]*|truenas|存储)(-|$)/)) return '存储';
+	if (match(n, /^(printer|laserjet|hp-(laserjet|officejet|deskjet)|打印机)(-|$)/)) return '打印机';
+	if (match(n, /^(ps[345]|playstation-?[345]|xbox|nintendo-switch|游戏机)(-|$)/)) return '游戏机';
+	return '';
+}
+
+// Cache by registered prefix, including misses. Never look up local MACs.
+function lookup(path, needed, optional, warnings) {
+	if (!length(needed)) return;
+	let file = fs.open(path, 'r');
+	if (!file && !optional) { push(warnings, '本地厂商库不可用'); return; }
+	let line;
+	while (file && length(needed) && (line = file.read('line'))) {
+		let tab = index(line, '\t');
+		if (tab < 0) continue;
+		let prefix = substr(line, 0, tab);
+		if (needed[prefix]) {
+			vendors[prefix] = trim(substr(line, tab+1));
+			delete needed[prefix];
 		}
 	}
+	if (file) file.close();
+	for (let prefix in needed) vendors[prefix] = '';
+}
+
+function identify(rows, warnings) {
+	let basic = {}, extra = {}, matches = {};
 	for (let m, c in rows) {
-		c.vendor = c.manufacturer || vendors[uc(replace(substr(m, 0, 8), /:/g, ''))] || '';
+		c.local_mac = !!(hex(substr(m, 0, 2)) & 2);
+		if (c.manufacturer || c.local_mac) continue;
+		let addr = uc(replace(m, /:/g, ''));
+		matches[m] = [];
+		for (let size in [9,7,6]) {
+			let prefix = substr(addr, 0, size);
+			push(matches[m], prefix);
+			if (!(prefix in vendors)) {
+				if (size == 6) basic[prefix] = true;
+				else extra[prefix] = true;
+			}
+		}
+	}
+	lookup(oui, basic, false, warnings);
+	lookup('/usr/share/client-manager/oui-extra.tsv', extra, true, warnings);
+	for (let m, c in rows) {
+		c.vendor = c.manufacturer;
+		for (let prefix in matches[m] || []) c.vendor ||= vendors[prefix] || '';
 		c.vendor_source = c.manufacturer ? 'user' : c.vendor ? 'oui' : '';
 		c.model = c.model_override || candidate(c.hostname);
 		c.model_source = c.model_override ? 'user' : c.model ? 'hostname' : '';
+		c.device_type = deviceType(c.model_override);
+		c.type_source = c.device_type ? 'user' : '';
+		if (!c.device_type) {
+			c.device_type = deviceType(c.hostname);
+			if (c.device_type) c.type_source = 'hostname';
+		}
 	}
+}
+
+function sample(source, id, rx, tx) {
+	if (!match(rx || '', /^[0-9]+$/) || !match(tx || '', /^[0-9]+$/)) return null;
+	let t = clock(true);
+	return { source, id, sampled_ms:t[0]*1000 + int(t[1]/1000000), rx_bytes:rx, tx_bytes:tx };
+}
+
+function stationStats(port, dump) {
+	let stations = {}, mac;
+	for (let line in dump) {
+		let header = match(line, /^Station\s+(\S+)\s+\(on ([^)]+)\)/);
+		if (header) {
+			mac = header[2] == port ? macaddr(header[1]) : null;
+			if (mac) stations[mac] = {};
+			continue;
+		}
+		let a = match(line, /^\s*(rx|tx) bytes:\s*([0-9]+)\s*$/);
+		if (mac && a) stations[mac][a[1]] = a[2];
+	}
+	for (let m, v in stations) stations[m] = sample('station', `station:${port}:${m}`, v.rx, v.tx);
+	return stations;
+}
+
+function validPort(p) {
+	return !!match(p, /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$/);
+}
+
+// A port counter is an aggregate, not a measurement of one host.
+function portStats(p, bridge) {
+	if (!validPort(p) || !validPort(bridge)) return null;
+	let dir = '/sys/class/net/' + p, path = fs.realpath(dir);
+	if (!path || index(path, '/virtual/') >= 0 || !fs.stat(dir+'/device') ||
+	    fs.stat(dir+'/phy80211') || fs.stat(dir+'/wireless') || !fs.stat(dir+'/brport') ||
+	    fs.realpath(dir+'/master') != fs.realpath('/sys/class/net/'+bridge)) return null;
+	let rx = trim(fs.readfile(dir+'/statistics/rx_bytes') || '');
+	let tx = trim(fs.readfile(dir+'/statistics/tx_bytes') || '');
+	return sample('port', 'port:'+p, rx, tx);
 }
 
 function lines(command, warnings, source) {
@@ -98,7 +171,7 @@ function sources(warnings) {
 		let name = i.interface, d = i.l3_device;
 		if (!d || !i.up || i.proto != 'static' || !allowed[name] || denied[name] || match(name, /wan/i)) continue;
 		let dev = bus.call('network.device', 'status', { name:d });
-		push(nets, { name, dev:d, addresses:i['ipv4-address'] || [] });
+		push(nets, { name, dev:d, members:dev?.['bridge-members'] || [], addresses:i['ipv4-address'] || [] });
 		ports[d] = name;
 		for (let p in dev?.['bridge-members'] || []) ports[p] = name;
 	}
@@ -106,16 +179,19 @@ function sources(warnings) {
 	if (!length(nets)) push(warnings, '未发现符合条件的局域网接口');
 	// iwinfo ubus is hosted by rpcd itself. Use its CLI to avoid self-deadlock.
 	for (let p, name in ports) {
-		if (!match(p, /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$/) || !fs.stat('/sys/class/net/' + p + '/phy80211')) continue;
+		if (!validPort(p) || !fs.stat('/sys/class/net/' + p + '/phy80211')) continue;
 		let info = join('\n', lines('iwinfo ' + p + ' info', warnings, p));
 		let freq = match(info, /\(([0-9.]+) GHz\)/)?.[1];
 		wifi[p] = { name, ssid:match(info, /ESSID: "(.*)"/)?.[1] || '',
 			band:!freq ? '' : +freq >= 5.925 ? '6 GHz' : +freq >= 4.9 ? '5 GHz' : +freq >= 2.4 ? '2.4 GHz' : '', stations:[] };
-		if (match(info, /Mode: Master/)) wifi[p].stations = lines('iwinfo ' + p + ' assoclist', warnings, p);
+		if (match(info, /Mode: Master/)) {
+			wifi[p].stations = lines('iwinfo ' + p + ' assoclist', warnings, p);
+			wifi[p].stats = stationStats(p, lines('iw dev ' + p + ' station dump', [], p));
+		}
 	}
 	let leases = fs.readfile('/tmp/dhcp.leases');
 	if (leases == null) push(warnings, 'DHCP 租约不可用');
-	return { nets, hosts, wifi, leases:split(leases || '', '\n'),
+	return { nets, hosts, wifi, portStats, leases:split(leases || '', '\n'),
 		neigh:[...lines('ip -4 neigh show', warnings, 'IPv4 邻居表'), ...lines('ip -6 neigh show', warnings, 'IPv6 邻居表')],
 		fdb:lines('bridge fdb show dynamic', warnings, '网桥转发表') };
 }
@@ -181,14 +257,25 @@ function aggregate(s, users, now, warnings) {
 		if (a[4] == 'REACHABLE') c.status = 'online';
 		else if (c.status != 'online' && a[4] != 'STALE') c.status = 'recent';
 	}
+	let members = {}, learned = {}, locations = {};
+	for (let n in s.nets) for (let p in n.members || []) members[p] = n.dev;
 	for (let l in s.fdb) {
 		let a = match(l, /^(\S+) dev (\S+) .*?master (\S+)/);
 		if (!a || !devices[a[3]] || match(l, /\b(self|permanent|static|local)\b/)) continue;
 		let c = row(a[1], devices[a[3]]);
 		if (!c) continue;
 		c.port = a[2];
+		learned[c.port] ||= {};
+		learned[c.port][c.mac] = true;
+		locations[c.mac] ||= {};
+		locations[c.mac][c.port] = a[3];
 		c.connection = s.wifi[c.port] ? 'wifi' : 'wired';
 		if (c.status != 'online') c.status = 'recent';
+	}
+	for (let m, loc in locations) {
+		let c = rows[m], p = c.port;
+		if (length(loc) == 1 && length(learned[p]) == 1 && !s.wifi[p] && members[p] == loc[p])
+			c.traffic = s.portStats(p, loc[p]);
 	}
 	for (let port, ap in s.wifi) for (let l in ap.stations) {
 		let a = match(l, /^([0-9a-f:]{17})\s+(-?[0-9]+) dBm/i);
@@ -196,6 +283,7 @@ function aggregate(s, users, now, warnings) {
 		let c = row(a[1], ap.name);
 		if (!c) continue;
 		c.status = 'online'; c.port = port; c.connection = 'wifi';
+		c.traffic = ap.stats?.[c.mac] || null;
 		c.signal = +a[2] < 0 ? +a[2] : null; c.ssid = ap.ssid; c.band = ap.band;
 	}
 	for (let m, old in history) {
