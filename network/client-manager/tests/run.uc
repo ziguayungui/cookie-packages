@@ -7,15 +7,13 @@ source = replace(source, '/etc/client-manager.json', dir + '/profiles');
 source = replace(source, '/etc/client-manager-history.json', dir + '/history');
 source = replace(source, '/usr/share/client-manager/oui.tsv', dir + '/oui');
 source = replace(source, '/usr/share/client-manager/oui-extra.tsv', dir + '/extra');
-source = replace(source, "return { 'client.manager':", "return { aggregate, save, profiles, candidate, stationStats, deviceType, validPort, updateHistory, loadHistory, archivedRow, 'client.manager':");
+source = replace(source, "return { 'client.manager':", "return { aggregate, save, profiles, candidate, deviceType, validPort, updateHistory, loadHistory, archivedRow, 'client.manager':");
 let api = loadstring(source)();
 fs.writefile(dir + '/profiles', '{}');
 fs.writefile(dir + '/oui', '001122\tFixture Vendor\n021122\tDo not use\n');
 fs.writefile(dir + '/extra', '0011223\tMedium\n001122334\tSpecific\n021122334\tIgnore\n');
 function check(b, label) { if (!b) die(label); }
-let stats = api.stationStats('ap0', ['Station 02:11:22:33:44:55 (on ap0)', '\trx bytes:\t9007199254740993', '\ttx bytes:\t0',
-	'Station 02:11:22:33:44:56 (on ap0)', '\trx bytes:\t5']);
-check(!stats['02:11:22:33:44:56'], 'incomplete sample');
+check(api.stationStats == null, 'station sampler removed');
 check(!api.validPort('eth0\nid') && !api.validPort('a;id') && !api.validPort('../lan2') && api.validPort('phy0-ap0'), 'shell-safe ports');
 let s = {
 	nets:[{name:'lan', dev:'br-lan', members:['lan2','ap0'], addresses:[{address:'192.168.1.1',mask:25}]}],
@@ -23,26 +21,25 @@ let s = {
 	leases:['5000 00:11:22:33:44:55 192.168.1.4 Pixel-8 *', '5000 02:11:22:33:44:55 192.168.1.7 Alice *', '5000 00:11:22:33:44:88 192.168.1.129 upstream *'],
 	neigh:['192.168.1.4 dev br-lan lladdr 00:11:22:33:44:55 REACHABLE', 'fe80::4 dev br-lan lladdr 00:11:22:33:44:55 STALE', '192.168.2.1 dev lan1 lladdr 00:11:22:33:44:88 REACHABLE'],
 	fdb:['00:11:22:33:44:55 dev lan2 master br-lan', '00:11:22:33:44:88 dev lan1 master br-wan'],
-	wifi:{ap0:{stats, name:'lan', ssid:'test', band:'5 GHz', stations:['02:11:22:33:44:55  -49 dBm / -95 dBm']}}
+	wifi:{ap0:{name:'lan', ssid:'test', band:'5 GHz', stations:['02:11:22:33:44:55  -49 dBm / -95 dBm']}}
 };
 let out = api.aggregate(s, {}, 1000, []).clients;
 check(length(out) == 2, 'WAN excluded');
 let a = out[0], b = out[1];
 check(a.observed && b.observed, 'presence from live sources');
 check(a.port == 'lan2' && a.reserved_ip == '192.168.1.4' && length(a.ipv4) == 1 && length(a.ipv6) == 1, 'wired');
-check(a.traffic == null, 'wired port aggregate is not exposed');
+for (let c in out) check(!('traffic' in c), 'traffic sampling removed');
 check(a.model_source == 'hostname' && a.vendor == 'Specific', 'OUI and model');
 check(b.signal == -49 && b.status == 'online' && !b.vendor && !b.model, 'private WiFi');
 for (let h in ['Galaxy-S23','iPhone-15-Pro','Pixel-8','Redmi-Note-12','Redmi-Note-12-Turbo']) check(api.candidate(h), h);
 check(a.device_type == '手机' && a.type_source == 'hostname' && !a.local_mac && b.local_mac && !b.device_type, 'type and MAC');
-check(b.traffic.source == 'station' && b.traffic.rx_bytes === '9007199254740993' && b.traffic.tx_bytes === '0' && b.traffic.sampled_ms > 0, 'station precision');
 for (let name, kind in {iPad:'平板', 'smart-TV':'电视', 'desktop-A':'电脑', DiskStation:'存储', LaserJet:'打印机', PS5:'游戏机', 'IP-Camera':'摄像头', 'SmartPlug':'智能家居', 'Wifi-Router':'网络设备', Alice:''})
 	check(api.deviceType(name) == kind, name);
 let types = api.aggregate(s, {'00:11:22:33:44:55':{model:'iPad Pro'}}, 1000, []).clients[0];
 check(types.device_type == '平板' && types.type_source == 'user', 'user overrides hostname');
 push(s.fdb, '00:11:22:39:44:56 dev lan2 master br-lan', '00:11:22:49:44:57 dev lan2 master br-lan');
 let shared = api.aggregate(s, {}, 1000, []).clients;
-check(!shared[0].traffic && !shared[2].traffic && !shared[3].traffic, 'wired traffic stays unavailable');
+check(!('traffic' in shared[0]) && !('traffic' in shared[2]) && !('traffic' in shared[3]), 'no traffic field for shared ports');
 check(shared[2].vendor == 'Medium' && shared[3].vendor == 'Fixture Vendor', '7 and 6 fallback');
 pop(s.fdb); pop(s.fdb);
 let p = {mac:a.mac,alias:'主机',manufacturer:'user vendor',model:'custom'};
@@ -85,7 +82,7 @@ let probing = api.aggregate(s, {}, 1050, []).clients[0];
 check(probing.observed === true && probing.status == 'recent', 'active neighbor probe');
 s.neigh = [];
 s.fdb = ['00:11:22:33:44:55 dev ap0 master br-lan'];
-s.wifi = {ap0:{stats, name:'lan', ssid:'test', band:'5 GHz', stations:[], assocKnown:true}};
+s.wifi = {ap0:{name:'lan', ssid:'test', band:'5 GHz', stations:[], assocKnown:true}};
 let wifiIdle = api.aggregate(s, {}, 1050, []).clients[0];
 check(wifiIdle.observed === false && wifiIdle.connection == 'unknown', 'unassociated WiFi FDB is not presence');
 s.wifi.ap0.stations = ['00:11:22:33:44:55  -50 dBm'];

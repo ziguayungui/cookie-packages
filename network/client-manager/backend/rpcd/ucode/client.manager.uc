@@ -175,7 +175,7 @@ function archivedRow(mac, rec, users, now) {
 		model_override:p.model || '', category:index(categories, p.category) >= 0 ? p.category : '',
 		ipv4:rec.ipv4 ? [rec.ipv4] : [], ipv6:[], status:rec.last_seen > 0 && now - rec.last_seen <= 300 ? 'recent' : (rec.last_seen > 0 ? 'offline' : 'unknown'),
 		connection:rec.connection || 'unknown', port:rec.port || '', ssid:rec.ssid || '', band:rec.band || '', signal:null,
-		network:'', last_seen:rec.last_seen || 0, expires:0, reserved_ip:'', traffic:null, observed:false,
+		network:'', last_seen:rec.last_seen || 0, expires:0, reserved_ip:'', observed:false,
 		archived:true, first_seen:rec.first_seen || 0
 	};
 }
@@ -296,28 +296,6 @@ function identify(rows, warnings, dhcp) {
 	}
 }
 
-function sample(source, id, rx, tx) {
-	if (!match(rx || '', /^[0-9]+$/) || !match(tx || '', /^[0-9]+$/)) return null;
-	let t = clock(true);
-	return { source, id, sampled_ms:t[0]*1000 + int(t[1]/1000000), rx_bytes:rx, tx_bytes:tx };
-}
-
-function stationStats(port, dump) {
-	let stations = {}, mac;
-	for (let line in dump) {
-		let header = match(line, /^Station\s+(\S+)\s+\(on ([^)]+)\)/);
-		if (header) {
-			mac = header[2] == port ? macaddr(header[1]) : null;
-			if (mac) stations[mac] = {};
-			continue;
-		}
-		let a = match(line, /^\s*(rx|tx) bytes:\s*([0-9]+)\s*$/);
-		if (mac && a) stations[mac][a[1]] = a[2];
-	}
-	for (let m, v in stations) stations[m] = sample('station', `station:${port}:${m}`, v.rx, v.tx);
-	return stations;
-}
-
 function validPort(p) {
 	return !match(p, /[\x01-\x1f\x7f]/) && index(p, chr(0)) < 0 && !!match(p, /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$/);
 }
@@ -363,7 +341,6 @@ function sources(warnings) {
 			let before = length(warnings);
 			wifi[p].stations = lines('iwinfo ' + p + ' assoclist', warnings, p);
 			wifi[p].assocKnown = length(warnings) == before;
-			wifi[p].stats = stationStats(p, lines('iw dev ' + p + ' station dump', [], p));
 		}
 	}
 	let leases = fs.readfile('/tmp/dhcp.leases');
@@ -397,7 +374,7 @@ function aggregate(s, users, now, warnings) {
 		let p = users[m] || {};
 		if (!rows[m]) rows[m] = { mac:m, hostname:'', alias:p.alias || '', manufacturer:p.manufacturer || '',
 			category:index(categories, p.category) >= 0 ? p.category : '', model_override:p.model || '', ipv4:[], ipv6:[], status:'unknown', connection:'unknown', port:'',
-			ssid:'', band:'', signal:null, network:'', last_seen:0, expires:0, reserved_ip:'', traffic:null, observed:false };
+			ssid:'', band:'', signal:null, network:'', last_seen:0, expires:0, reserved_ip:'', observed:false };
 		if (network) rows[m].network = network;
 		return rows[m];
 	}
@@ -464,7 +441,6 @@ function aggregate(s, users, now, warnings) {
 		if (!c) continue;
 		c.observed = true;
 		c.status = 'online'; c.port = port; c.connection = 'wifi';
-		c.traffic = ap.stats?.[c.mac] || null;
 		c.signal = +a[2] < 0 ? +a[2] : null; c.ssid = ap.ssid; c.band = ap.band;
 	}
 	for (let m, c in rows) if (c.status == 'online') c.last_seen = now;
