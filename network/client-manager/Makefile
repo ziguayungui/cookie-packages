@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=client-manager
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=MIT
 
 include $(INCLUDE_DIR)/package.mk
@@ -23,6 +23,7 @@ endef
 
 define Package/client-manager/conffiles
 /etc/client-manager.json
+/etc/client-manager-history.json
 endef
 
 define Build/Compile
@@ -35,7 +36,8 @@ define Package/client-manager/install
 	$(INSTALL_DATA) ./files/90-client-manager $(1)/etc/hotplug.d/dhcp/
 	$(INSTALL_DATA) ./files/client-manager-dhcp.uc $(1)/usr/libexec/
 	echo '{}' > $(1)/etc/client-manager.json
-	chmod 0600 $(1)/etc/client-manager.json
+	echo '{}' > $(1)/etc/client-manager-history.json
+	chmod 0600 $(1)/etc/client-manager.json $(1)/etc/client-manager-history.json
 endef
 
 define Package/client-manager/postinst
