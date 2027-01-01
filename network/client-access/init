@@ -1,0 +1,11 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: MIT
+START=96
+USE_PROCD=1
+start_service() { :; }
+service_triggers() {
+	procd_add_reload_trigger firewall network
+}
+reload_service() {
+	/usr/libexec/client-access.uc cleanup
+}

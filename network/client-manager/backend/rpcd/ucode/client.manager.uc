@@ -3,11 +3,21 @@
 const fs = require('fs');
 const cfg = '/etc/client-manager.json';
 const oui = '/usr/share/client-manager/oui.tsv';
+const categories = ['手机','平板','电脑','电视','存储','打印机','游戏机','摄像头','智能家居','网络设备','其他'];
+
+function hints() {
+	try {
+		let data = json(fs.readfile('/tmp/run/client-manager-dhcp.json', 65536));
+		if (type(data) == 'object') return data;
+	} catch (e) {}
+	return {};
+}
+
 let history = {}, vendors = {};
 
 function macaddr(s) {
 	let m = lc(s || '');
-	return match(m, /^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$/) && m != '00:00:00:00:00:00' ? m : null;
+	return length(m) == 17 && match(m, /^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$/) && m != '00:00:00:00:00:00' ? m : null;
 }
 
 function profiles() {
@@ -26,7 +36,12 @@ function save(a) {
 		p[k] = trim(a[k]);
 	}
 	let all = profiles();
-	if (p.alias || p.manufacturer || p.model) all[mac] = p;
+	// Empty/missing is the legacy RPC default. Only an explicit auto clears it.
+	let cat = a.category ?? '';
+	if (type(cat) != 'string' || (cat != '' && cat != 'auto' && index(categories, cat) < 0))
+		return { ok:false, error:'不支持的设备分类' };
+	p.category = cat == 'auto' ? '' : (cat || all[mac]?.category || '');
+	if (p.alias || p.manufacturer || p.model || p.category) all[mac] = p;
 	else delete all[mac];
 	let tmp = cfg + '.new', data = sprintf('%J', all);
 	let f = fs.open(tmp, 'w', 0600);
@@ -41,7 +56,7 @@ function save(a) {
 
 function candidate(name) {
 	let n = replace(name, /[ _]+/g, '-');
-	if (match(n, /^(iphone-?([0-9]{1,2}|se|xr?|xs)(-(pro(-max)?|plus|mini|max))?|pixel-?[0-9]{1,2}a?(-pro)?(-xl)?|galaxy-((tab-)?[sam][0-9]{1,3}|z-(fold|flip)-?[0-9])(-(ultra|plus|fe))?|redmi-(note-)?[0-9]{1,2}[ac]?(-pro)?|oneplus-?[0-9]{1,2}r?|xiaomi-[0-9]{1,2}(-pro|-ultra)?|ipad-(pro|air|mini)(-[0-9]+)?|macbook-(air|pro)(-m[1-9])?|ps[345]|playstation-?[345]|xbox-series-[xs]|nintendo-switch(-oled|-lite)?)$/i))
+	if (match(n, /^(iphone-?([0-9]{1,2}|se|xr?|xs)(-(pro(-max)?|plus|mini|max))?|pixel-?[0-9]{1,2}a?(-pro)?(-xl)?|galaxy-((tab-)?[sam][0-9]{1,3}|z-(fold|flip)-?[0-9])(-(ultra|plus|fe))?|redmi-(note-)?[0-9]{1,2}[ac]?(-(pro|turbo))?|oneplus-?[0-9]{1,2}r?|xiaomi-[0-9]{1,2}(-pro|-ultra)?|ipad-(pro|air|mini)(-[0-9]+)?|macbook-(air|pro)(-m[1-9])?|ps[345]|playstation-?[345]|xbox-series-[xs]|nintendo-switch(-oled|-lite)?)$/i))
 		return replace(n, /-/g, ' ');
 	return '';
 }
@@ -55,6 +70,9 @@ function deviceType(value) {
 	if (match(n, /^(nas|diskstation|synology-ds[0-9]+[a-z+]*|truenas|存储)(-|$)/)) return '存储';
 	if (match(n, /^(printer|laserjet|hp-(laserjet|officejet|deskjet)|打印机)(-|$)/)) return '打印机';
 	if (match(n, /^(ps[345]|playstation-?[345]|xbox|nintendo-switch|游戏机)(-|$)/)) return '游戏机';
+	if (match(n, /^(ip-?cam(era)?|network-camera|webcam|tapo-c[0-9]{3}[a-z]*|摄像头)(-|$)/)) return '摄像头';
+	if (match(n, /^(smart-?(plug|bulb|light|speaker|thermostat)|roborock-vacuum|yeelink-light|philips-hue|智能家居)(-|$)/)) return '智能家居';
+	if (match(n, /^(router|wifi-?(router|extender)|access-point|路由器|网络设备)(-|$)/)) return '网络设备';
 	return '';
 }
 
@@ -77,7 +95,7 @@ function lookup(path, needed, optional, warnings) {
 	for (let prefix in needed) vendors[prefix] = '';
 }
 
-function identify(rows, warnings) {
+function identify(rows, warnings, dhcp) {
 	let basic = {}, extra = {}, matches = {};
 	for (let m, c in rows) {
 		c.local_mac = !!(hex(substr(m, 0, 2)) & 2);
@@ -101,11 +119,20 @@ function identify(rows, warnings) {
 		c.vendor_source = c.manufacturer ? 'user' : c.vendor ? 'oui' : '';
 		c.model = c.model_override || candidate(c.hostname);
 		c.model_source = c.model_override ? 'user' : c.model ? 'hostname' : '';
+		if (c.category) {
+			c.device_type = c.category;
+			c.type_source = 'manual';
+			continue;
+		}
 		c.device_type = deviceType(c.model_override);
 		c.type_source = c.device_type ? 'user' : '';
 		if (!c.device_type) {
 			c.device_type = deviceType(c.hostname);
 			if (c.device_type) c.type_source = 'hostname';
+		}
+		if (!c.device_type && dhcp[m]) {
+			c.device_type = dhcp[m];
+			c.type_source = 'dhcp';
 		}
 	}
 }
@@ -133,7 +160,7 @@ function stationStats(port, dump) {
 }
 
 function validPort(p) {
-	return !!match(p, /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$/);
+	return !match(p, /[\x01-\x1f\x7f]/) && index(p, chr(0)) < 0 && !!match(p, /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$/);
 }
 
 // A port counter is an aggregate, not a measurement of one host.
@@ -191,7 +218,7 @@ function sources(warnings) {
 	}
 	let leases = fs.readfile('/tmp/dhcp.leases');
 	if (leases == null) push(warnings, 'DHCP 租约不可用');
-	return { nets, hosts, wifi, portStats, leases:split(leases || '', '\n'),
+	return { nets, hosts, wifi, portStats, hints:hints(), uptime:clock(true)[0], leases:split(leases || '', '\n'),
 		neigh:[...lines('ip -4 neigh show', warnings, 'IPv4 邻居表'), ...lines('ip -6 neigh show', warnings, 'IPv6 邻居表')],
 		fdb:lines('bridge fdb show dynamic', warnings, '网桥转发表') };
 }
@@ -212,14 +239,14 @@ function subnet(ip, nets) {
 }
 
 function aggregate(s, users, now, warnings) {
-	let rows = {}, devices = {}, networks = {};
+	let rows = {}, dhcp = {}, devices = {}, networks = {};
 	for (let n in s.nets) { devices[n.dev] = n.name; networks[n.name] = true; }
 	function row(mac, network) {
 		let m = macaddr(mac);
 		if (!m) return null;
 		let p = users[m] || {};
 		if (!rows[m]) rows[m] = { mac:m, hostname:'', alias:p.alias || '', manufacturer:p.manufacturer || '',
-			model_override:p.model || '', ipv4:[], ipv6:[], status:'unknown', connection:'unknown', port:'',
+			category:index(categories, p.category) >= 0 ? p.category : '', model_override:p.model || '', ipv4:[], ipv6:[], status:'unknown', connection:'unknown', port:'',
 			ssid:'', band:'', signal:null, network:'', last_seen:0, expires:0, reserved_ip:'', traffic:null };
 		if (network) rows[m].network = network;
 		return rows[m];
@@ -245,7 +272,13 @@ function aggregate(s, users, now, warnings) {
 		c.expires = +a[0];
 		if (a[3] != '*') c.hostname = a[3];
 		if (c.expires && c.expires <= now) c.status = 'offline';
-		else push(c.ipv4, a[2]);
+		else {
+			push(c.ipv4, a[2]);
+			// No new clients from hints; require an exact, active LAN lease.
+			let h = s.hints?.[c.mac];
+			if (h && h.ip === a[2] && h.until > s.uptime && h.until <= s.uptime + 86400 && index(categories, h.kind) >= 0)
+				dhcp[c.mac] = h.kind;
+		}
 	}
 	for (let l in s.neigh) {
 		let a = match(l, /^(\S+) dev (\S+) lladdr (\S+) .*?(REACHABLE|DELAY|PROBE|STALE)\s*$/);
@@ -298,7 +331,7 @@ function aggregate(s, users, now, warnings) {
 		c.last_seen = now;
 		history[m] = { last_seen:now, hostname:c.hostname, network:c.network };
 	}
-	identify(rows, warnings);
+	identify(rows, warnings, dhcp);
 	return { ok:true, clients:values(rows), warnings };
 }
 
@@ -309,7 +342,7 @@ return { 'client.manager': {
 		try { req.reply(aggregate(sources(warnings), users, time(), warnings)); }
 		catch (e) { req.reply({ ok:false, clients:[], warnings, error:`${e}` }); }
 	} },
-	save_profile: { args:{ mac:'', alias:'', manufacturer:'', model:'' }, call:function(req) {
+	save_profile: { args:{ mac:'', alias:'', manufacturer:'', model:'', category:'' }, call:function(req) {
 		try { req.reply(save(req.args)); }
 		catch (e) { req.reply({ ok:false, error:'设备备注保存失败，请检查配置文件及剩余空间' }); }
 	} }

@@ -15,7 +15,7 @@ function check(b, label) { if (!b) die(label); }
 let stats = api.stationStats('ap0', ['Station 02:11:22:33:44:55 (on ap0)', '\trx bytes:\t9007199254740993', '\ttx bytes:\t0',
 	'Station 02:11:22:33:44:56 (on ap0)', '\trx bytes:\t5']);
 check(!stats['02:11:22:33:44:56'], 'incomplete sample');
-check(!api.validPort('a;id') && !api.validPort('../lan2') && api.validPort('phy0-ap0'), 'shell-safe ports');
+check(!api.validPort('eth0\nid') && !api.validPort('a;id') && !api.validPort('../lan2') && api.validPort('phy0-ap0'), 'shell-safe ports');
 let s = {
 	portStats:(p, br) => ({source:'port', id:'port:'+p, sampled_ms:1234, rx_bytes:'10', tx_bytes:'12'}),
 	nets:[{name:'lan', dev:'br-lan', members:['lan2','ap0'], addresses:[{address:'192.168.1.1',mask:25}]}],
@@ -31,11 +31,11 @@ let a = out[0], b = out[1];
 check(a.port == 'lan2' && a.reserved_ip == '192.168.1.4' && length(a.ipv4) == 1 && length(a.ipv6) == 1, 'wired');
 check(a.model_source == 'hostname' && a.vendor == 'Specific', 'OUI and model');
 check(b.signal == -49 && b.status == 'online' && !b.vendor && !b.model, 'private WiFi');
-for (let h in ['Galaxy-S23','iPhone-15-Pro','Pixel-8','Redmi-Note-12']) check(api.candidate(h), h);
+for (let h in ['Galaxy-S23','iPhone-15-Pro','Pixel-8','Redmi-Note-12','Redmi-Note-12-Turbo']) check(api.candidate(h), h);
 check(a.device_type == '手机' && a.type_source == 'hostname' && !a.local_mac && b.local_mac && !b.device_type, 'type and MAC');
 check(a.traffic.source == 'port' && a.traffic.id == 'port:lan2', 'single port');
 check(b.traffic.source == 'station' && b.traffic.rx_bytes === '9007199254740993' && b.traffic.tx_bytes === '0' && b.traffic.sampled_ms > 0, 'station precision');
-for (let name, kind in {iPad:'平板', 'smart-TV':'电视', 'desktop-A':'电脑', DiskStation:'存储', LaserJet:'打印机', PS5:'游戏机', Alice:''})
+for (let name, kind in {iPad:'平板', 'smart-TV':'电视', 'desktop-A':'电脑', DiskStation:'存储', LaserJet:'打印机', PS5:'游戏机', 'IP-Camera':'摄像头', 'SmartPlug':'智能家居', 'Wifi-Router':'网络设备', Alice:''})
 	check(api.deviceType(name) == kind, name);
 let types = api.aggregate(s, {'00:11:22:33:44:55':{model:'iPad Pro'}}, 1000, []).clients[0];
 check(types.device_type == '平板' && types.type_source == 'user', 'user overrides hostname');
@@ -52,6 +52,24 @@ a = api.aggregate(s, api.profiles(), 1001, []).clients[0];
 check(a.alias == '主机' && a.vendor_source == 'user' && a.model == 'custom', 'override');
 p.alias = 'bad\nname'; check(!api.save(p).ok, 'control character');
 p.alias = p.model = p.manufacturer = ''; check(api.save(p).ok && !length(api.profiles()), 'clear');
+p.category = '摄像头';
+check(api.save(p).ok, 'category only');
+delete p.category;
+check(api.save(p).ok && api.profiles()[a.mac].category == '摄像头', 'old RPC preserves category');
+p.category = ''; p.model = 'iPad';
+check(api.save(p).ok, 'default category');
+let manual = api.aggregate(s, api.profiles(), 1001, []).clients[0];
+check(manual.category == '摄像头' && manual.device_type == '摄像头' && manual.type_source == 'manual', 'manual override');
+p.category = 'invalid'; check(!api.save(p).ok && api.profiles()[a.mac].category == '摄像头', 'invalid category');
+p.category = 'auto'; p.model = '';
+check(api.save(p).ok && !length(api.profiles()), 'auto clears category');
+s.hints = {}; s.uptime = 100;
+s.hints[b.mac] = {kind:'智能家居', ip:'192.168.1.7', until:200};
+let inferred = api.aggregate(s, {}, 1001, []).clients[1];
+check(inferred.type_source == 'dhcp' && inferred.device_type == '智能家居' && !inferred.vendor && !inferred.category, 'passive only');
+s.uptime = 201; check(!api.aggregate(s, {}, 1001, []).clients[1].device_type, 'expired hint');
+s.uptime = 100; s.hints[b.mac].ip = '192.168.1.20';
+check(!api.aggregate(s, {}, 1001, []).clients[1].device_type, 'wrong lease');
 s.neigh = []; s.fdb = []; s.wifi = {};
 check(api.aggregate(s, {}, 1050, []).clients[0].status == 'recent', 'recent');
 check(api.aggregate(s, {}, 1500, []).clients[0].status == 'offline', 'offline');

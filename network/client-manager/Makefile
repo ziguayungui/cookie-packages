@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=client-manager
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_LICENSE:=MIT
 
 include $(INCLUDE_DIR)/package.mk
@@ -31,6 +31,9 @@ endef
 define Package/client-manager/install
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/ucode $(1)/etc
 	$(INSTALL_BIN) ./backend/rpcd/ucode/client.manager.uc $(1)/usr/share/rpcd/ucode/
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/dhcp $(1)/usr/libexec
+	$(INSTALL_DATA) ./files/90-client-manager $(1)/etc/hotplug.d/dhcp/
+	$(INSTALL_DATA) ./files/client-manager-dhcp.uc $(1)/usr/libexec/
 	echo '{}' > $(1)/etc/client-manager.json
 	chmod 0600 $(1)/etc/client-manager.json
 endef

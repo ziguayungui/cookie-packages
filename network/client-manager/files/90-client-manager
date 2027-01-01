@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Sourced by OpenWrt hotplug-call. No DHCP changes, probes or external requests.
+case "$ACTION" in
+	add|update|remove) /usr/bin/ucode /usr/libexec/client-manager-dhcp.uc >/dev/null 2>&1 || : ;;
+esac
