@@ -48,8 +48,9 @@ function loadHistory(warnings) {
 			if (!m || m != mac || type(rec) != 'object' || !number(rec.first_seen) || rec.first_seen < 1 ||
 			    !number(rec.last_seen) || rec.last_seen < 0 || type(rec.acknowledged) != 'bool')
 				invalidHistory();
+			// Kept only for rollback compatibility with the removed prompt.
 			clean.devices[m] = {
-				first_seen:rec.first_seen, last_seen:rec.last_seen, acknowledged:rec.acknowledged,
+				first_seen:rec.first_seen, last_seen:rec.last_seen, acknowledged:true,
 				hostname:textValue(rec.hostname, 255), ipv4:textValue(rec.ipv4, 45),
 				connection:rec.connection == 'wifi' || rec.connection == 'wired' ? rec.connection : '',
 				port:textValue(rec.port, 32), ssid:textValue(rec.ssid, 128), band:textValue(rec.band, 16)
@@ -134,7 +135,7 @@ function updateHistory(clients, now, warnings) {
 				if (c.observed !== true) continue;
 				state.devices[c.mac] = {
 					first_seen:now, last_seen:now,
-					acknowledged:false, ...snapshot(c)
+					acknowledged:true, ...snapshot(c)
 				};
 				urgent = changed = true;
 				continue;
@@ -155,7 +156,6 @@ function updateHistory(clients, now, warnings) {
 	if (length(known) > maxDevices) {
 		let order = sort(known, (a, b) => {
 			let left = state.devices[a], right = state.devices[b];
-			if (left.acknowledged != right.acknowledged) return left.acknowledged ? -1 : 1;
 			return (right.last_seen || right.first_seen) - (left.last_seen || left.first_seen);
 		});
 		while (length(order) > maxDevices) {
@@ -176,23 +176,8 @@ function archivedRow(mac, rec, users, now) {
 		ipv4:rec.ipv4 ? [rec.ipv4] : [], ipv6:[], status:rec.last_seen > 0 && now - rec.last_seen <= 300 ? 'recent' : (rec.last_seen > 0 ? 'offline' : 'unknown'),
 		connection:rec.connection || 'unknown', port:rec.port || '', ssid:rec.ssid || '', band:rec.band || '', signal:null,
 		network:'', last_seen:rec.last_seen || 0, expires:0, reserved_ip:'', traffic:null, observed:false,
-		archived:true, first_seen:rec.first_seen || 0, acknowledged:rec.acknowledged === true, is_new:rec.acknowledged !== true
+		archived:true, first_seen:rec.first_seen || 0
 	};
-}
-function markKnown(mac, now, warnings) {
-	let m = macaddr(mac);
-	if (!m) return { ok:false, error:'MAC 地址无效' };
-	let state = loadHistory(warnings);
-	if (!state) return { ok:false, error:historyFailed ? '设备历史不可用，无法记录确认状态' : '设备历史尚未建立，请先刷新设备列表' };
-	let rec = state.devices[m];
-	if (!rec) return { ok:false, error:'未找到设备记录，请刷新列表后重试' };
-	if (rec.acknowledged) return { ok:true, error:'' };
-	rec.acknowledged = true;
-	if (!saveHistory(state, now, warnings)) {
-		rec.acknowledged = false;
-		return { ok:false, error:'保存新设备确认状态失败，请检查存储空间后重试' };
-	}
-	return { ok:true, error:'' };
 }
 function profiles() {
 	let data = json(fs.readfile(cfg));
@@ -524,8 +509,6 @@ return { 'client.manager': {
 					let rec = state.devices[c.mac];
 					c.first_seen = rec?.first_seen || 0;
 					c.last_seen = rec ? rec.last_seen : (c.last_seen || 0);
-					c.acknowledged = rec ? rec.acknowledged === true : true;
-					c.is_new = rec ? !rec.acknowledged : false;
 					// Current means present in a live source; lease/config rows belong to history.
 					c.archived = !c.observed;
 					if (rec && !c.observed) {
@@ -549,7 +532,7 @@ return { 'client.manager': {
 				for (let mac, c in archived) push(clients, c);
 			} else {
 				for (let c in current) {
-					c.first_seen = 0; c.acknowledged = false; c.is_new = false; c.archived = !c.observed;
+					c.first_seen = 0; c.archived = !c.observed;
 				}
 			}
 			req.reply({
@@ -562,9 +545,5 @@ return { 'client.manager': {
 	save_profile: { args:{ mac:'', alias:'', manufacturer:'', model:'', category:'' }, call:function(req) {
 		try { req.reply(save(req.args)); }
 		catch (e) { req.reply({ ok:false, error:'设备备注保存失败，请检查配置文件及剩余空间' }); }
-	} },
-	mark_known: { args:{ mac:'' }, call:function(req) {
-		try { req.reply(markKnown(req.args.mac, time(), [])); }
-		catch (e) { req.reply({ ok:false, error:'保存新设备确认状态失败' }); }
 	} }
 } };

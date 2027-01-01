@@ -7,7 +7,7 @@ source = replace(source, '/etc/client-manager.json', dir + '/profiles');
 source = replace(source, '/etc/client-manager-history.json', dir + '/history');
 source = replace(source, '/usr/share/client-manager/oui.tsv', dir + '/oui');
 source = replace(source, '/usr/share/client-manager/oui-extra.tsv', dir + '/extra');
-source = replace(source, "return { 'client.manager':", "return { aggregate, save, profiles, candidate, stationStats, deviceType, validPort, updateHistory, loadHistory, markKnown, archivedRow, 'client.manager':");
+source = replace(source, "return { 'client.manager':", "return { aggregate, save, profiles, candidate, stationStats, deviceType, validPort, updateHistory, loadHistory, archivedRow, 'client.manager':");
 let api = loadstring(source)();
 fs.writefile(dir + '/profiles', '{}');
 fs.writefile(dir + '/oui', '001122\tFixture Vendor\n021122\tDo not use\n');
@@ -99,25 +99,23 @@ let wifiFallback = api.aggregate(s, {}, 1050, []).clients[0];
 check(wifiFallback.observed === true && wifiFallback.status == 'recent', 'WiFi FDB fallback when assoclist unavailable');
 s.fdb = []; s.wifi = {};
 
-// Historical sightings: first overview is a quiet baseline, then new MACs
-// remain flagged until explicitly acknowledged and survive a module reload.
+// Historical sightings persist first/last appearance without a new-device prompt.
 let now = 2000000000;
 let hist = api.updateHistory(out, now, []);
 check(hist && length(keys(hist.devices)) == 2, 'initial baseline');
-check(hist.devices[out[0].mac].acknowledged === true && hist.devices[out[0].mac].last_seen == now, 'baseline quiet');
+check(hist.devices[out[0].mac].last_seen == now, 'baseline saves last seen');
 check(fs.readfile(dir + '/history') != null, 'baseline saved');
 api.updateHistory(out, now + 10, []);
 let fresh = { mac:'00:11:22:33:44:66', hostname:'Fresh-Phone', observed:true, status:'online',
 	ipv4:['192.168.1.9'], ipv6:[], connection:'wifi', port:'ap0', ssid:'test', band:'5 GHz' };
 hist = api.updateHistory([...out, fresh], now + 20, []);
-check(hist.devices[fresh.mac].acknowledged === false && hist.devices[fresh.mac].first_seen == now + 20, 'new sighting');
+check(hist.devices[fresh.mac].first_seen == now + 20 && hist.devices[fresh.mac].last_seen == now + 20, 'new sighting retained');
 let reloaded = loadstring(source)();
 check(length(keys(reloaded.loadHistory([]).devices)) == 3, 'persisted reload');
-check(reloaded.markKnown(fresh.mac, now + 30, []).ok, 'acknowledge');
-check(reloaded.loadHistory([]).devices[fresh.mac].acknowledged === true, 'ack survives reload');
-check(!reloaded.markKnown('00:11:22:33:44:99', now + 30, []).ok, 'unknown ack rejected');
+check(reloaded.loadHistory([]).devices[fresh.mac].first_seen == now + 20, 'new sighting survives reload');
+check(api.markKnown == null && api['client.manager'].mark_known == null, 'confirmation API removed');
 let old = reloaded.archivedRow(fresh.mac, reloaded.loadHistory([]).devices[fresh.mac], {}, now + 40);
-check(old.archived && old.is_new === false && old.first_seen == now + 20 && old.last_seen == now + 20, 'archive projection');
+check(old.archived && old.is_new == null && old.acknowledged == null && old.first_seen == now + 20 && old.last_seen == now + 20, 'archive projection without prompt fields');
 check(reloaded.archivedRow(fresh.mac, reloaded.loadHistory([]).devices[fresh.mac], {}, now + 500).status == 'offline', 'archive offline');
 let ignored = { ...fresh, mac:'00:11:22:33:44:77', observed:false };
 reloaded.updateHistory([...out, ignored], now + 50, []);
@@ -132,7 +130,6 @@ let broken = loadstring(replace(source, dir + '/history', corruptPath))();
 let warn = [];
 check(broken.updateHistory(out, now, warn) === null && length(warn) > 0, 'corrupt refused');
 check(fs.readfile(corruptPath) == 'not history', 'corrupt untouched');
-check(!broken.markKnown(fresh.mac, now, []).ok, 'broken ack rejected');
 fs.unlink(dir + '/history'); fs.unlink(dir + '/history.lock');
 fs.unlink(corruptPath);
 fs.unlink(dir + '/extra'); fs.unlink(dir + '/profiles'); fs.unlink(dir + '/oui'); fs.rmdir(dir);
