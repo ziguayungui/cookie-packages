@@ -322,18 +322,6 @@ function validPort(p) {
 	return !match(p, /[\x01-\x1f\x7f]/) && index(p, chr(0)) < 0 && !!match(p, /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$/);
 }
 
-// A port counter is an aggregate, not a measurement of one host.
-function portStats(p, bridge) {
-	if (!validPort(p) || !validPort(bridge)) return null;
-	let dir = '/sys/class/net/' + p, path = fs.realpath(dir);
-	if (!path || index(path, '/virtual/') >= 0 || !fs.stat(dir+'/device') ||
-	    fs.stat(dir+'/phy80211') || fs.stat(dir+'/wireless') || !fs.stat(dir+'/brport') ||
-	    fs.realpath(dir+'/master') != fs.realpath('/sys/class/net/'+bridge)) return null;
-	let rx = trim(fs.readfile(dir+'/statistics/rx_bytes') || '');
-	let tx = trim(fs.readfile(dir+'/statistics/tx_bytes') || '');
-	return sample('port', 'port:'+p, rx, tx);
-}
-
 function lines(command, warnings, source) {
 	let f = fs.popen(command + ' 2>/dev/null', 'r');
 	let data = f ? f.read('all') : '';
@@ -380,7 +368,7 @@ function sources(warnings) {
 	}
 	let leases = fs.readfile('/tmp/dhcp.leases');
 	if (leases == null) push(warnings, 'DHCP 租约不可用');
-	return { nets, hosts, wifi, portStats, hints:hints(), uptime:clock(true)[0], leases:split(leases || '', '\n'),
+	return { nets, hosts, wifi, hints:hints(), uptime:clock(true)[0], leases:split(leases || '', '\n'),
 		neigh:[...lines('ip -4 neigh show', warnings, 'IPv4 邻居表'), ...lines('ip -6 neigh show', warnings, 'IPv6 邻居表')],
 		fdb:lines('bridge fdb show dynamic', warnings, '网桥转发表') };
 }
@@ -456,8 +444,6 @@ function aggregate(s, users, now, warnings) {
 		if (state == 'REACHABLE') { c.observed = true; c.status = 'online'; }
 		else if (state != 'STALE') { c.observed = true; if (c.status != 'online') c.status = 'recent'; }
 	}
-	let members = {}, learned = {}, locations = {};
-	for (let n in s.nets) for (let p in n.members || []) members[p] = n.dev;
 	for (let l in s.fdb) {
 		let a = match(l, /^(\S+) dev (\S+) .*?master (\S+)/);
 		if (!a || !devices[a[3]] || match(l, /\b(self|permanent|static|local)\b/)) continue;
@@ -468,17 +454,8 @@ function aggregate(s, users, now, warnings) {
 		if (!c) continue;
 		c.observed = true;
 		c.port = a[2];
-		learned[c.port] ||= {};
-		learned[c.port][c.mac] = true;
-		locations[c.mac] ||= {};
-		locations[c.mac][c.port] = a[3];
 		c.connection = s.wifi[c.port] ? 'wifi' : 'wired';
 		if (c.status != 'online') c.status = 'recent';
-	}
-	for (let m, loc in locations) {
-		let c = rows[m], p = c.port;
-		if (length(loc) == 1 && length(learned[p]) == 1 && !s.wifi[p] && members[p] == loc[p])
-			c.traffic = s.portStats(p, loc[p]);
 	}
 	for (let port, ap in s.wifi) for (let l in ap.stations) {
 		let a = match(l, /^([0-9a-f:]{17})\s+(-?[0-9]+) dBm/i);
