@@ -384,9 +384,12 @@ function sources(warnings) {
 		let info = join('\n', lines('iwinfo ' + p + ' info', warnings, p));
 		let freq = match(info, /\(([0-9.]+) GHz\)/)?.[1];
 		wifi[p] = { name, ssid:match(info, /ESSID: "(.*)"/)?.[1] || '',
-			band:!freq ? '' : +freq >= 5.925 ? '6 GHz' : +freq >= 4.9 ? '5 GHz' : +freq >= 2.4 ? '2.4 GHz' : '', stations:[] };
+			band:!freq ? '' : +freq >= 5.925 ? '6 GHz' : +freq >= 4.9 ? '5 GHz' : +freq >= 2.4 ? '2.4 GHz' : '',
+			stations:[], assocKnown:false };
 		if (match(info, /Mode: Master/)) {
+			let before = length(warnings);
 			wifi[p].stations = lines('iwinfo ' + p + ' assoclist', warnings, p);
+			wifi[p].assocKnown = length(warnings) == before;
 			wifi[p].stats = stationStats(p, lines('iw dev ' + p + ' station dump', [], p));
 		}
 	}
@@ -448,7 +451,7 @@ function aggregate(s, users, now, warnings) {
 		if (c.expires && c.expires <= now) c.status = 'offline';
 		else {
 			push(c.ipv4, a[2]);
-			c.observed = true;
+			// An active lease is address state, not proof the client is present.
 			// No new clients from hints; require an exact, active LAN lease.
 			let h = s.hints?.[c.mac];
 			if (h && h.ip === a[2] && h.until > s.uptime && h.until <= s.uptime + 86400 && index(categories, h.kind) >= 0)
@@ -458,19 +461,24 @@ function aggregate(s, users, now, warnings) {
 	for (let l in s.neigh) {
 		let a = match(l, /^(\S+) dev (\S+) lladdr (\S+) .*?(REACHABLE|DELAY|PROBE|STALE)\s*$/);
 		if (!a || !devices[a[2]]) continue;
-		let c = row(a[3], devices[a[2]]);
+		let state = a[4], c = rows[a[3]];
+		// A stale cache entry may enrich a known row, but cannot make it current.
+		if (!c && state == 'STALE') continue;
+		c ||= row(a[3], devices[a[2]]);
 		if (!c) continue;
 		let list = index(a[1], ':') >= 0 ? c.ipv6 : c.ipv4;
 		if (index(list, a[1]) < 0) push(list, a[1]);
-		c.observed = true;
-		if (a[4] == 'REACHABLE') c.status = 'online';
-		else if (c.status != 'online' && a[4] != 'STALE') c.status = 'recent';
+		if (state == 'REACHABLE') { c.observed = true; c.status = 'online'; }
+		else if (state != 'STALE') { c.observed = true; if (c.status != 'online') c.status = 'recent'; }
 	}
 	let members = {}, learned = {}, locations = {};
 	for (let n in s.nets) for (let p in n.members || []) members[p] = n.dev;
 	for (let l in s.fdb) {
 		let a = match(l, /^(\S+) dev (\S+) .*?master (\S+)/);
 		if (!a || !devices[a[3]] || match(l, /\b(self|permanent|static|local)\b/)) continue;
+		// A bridge entry can outlive Wi-Fi association. Use it only as a fallback
+		// when the association list for that radio is unavailable.
+		if (s.wifi[a[2]]?.assocKnown === true) continue;
 		let c = row(a[1], devices[a[3]]);
 		if (!c) continue;
 		c.observed = true;
@@ -518,8 +526,8 @@ return { 'client.manager': {
 					c.last_seen = rec ? rec.last_seen : (c.last_seen || 0);
 					c.acknowledged = rec ? rec.acknowledged === true : true;
 					c.is_new = rec ? !rec.acknowledged : false;
-					// A saved profile must not make an archived device look live.
-					c.archived = rec ? (!c.observed && rec.last_seen > 0) : false;
+					// Current means present in a live source; lease/config rows belong to history.
+					c.archived = !c.observed;
 					if (rec && !c.observed) {
 						let touched = false;
 						if (!c.hostname && rec.hostname) { c.hostname = rec.hostname; touched = true; }
@@ -541,7 +549,7 @@ return { 'client.manager': {
 				for (let mac, c in archived) push(clients, c);
 			} else {
 				for (let c in current) {
-					c.first_seen = 0; c.acknowledged = false; c.is_new = false; c.archived = false;
+					c.first_seen = 0; c.acknowledged = false; c.is_new = false; c.archived = !c.observed;
 				}
 			}
 			req.reply({

@@ -29,6 +29,7 @@ let s = {
 let out = api.aggregate(s, {}, 1000, []).clients;
 check(length(out) == 2, 'WAN excluded');
 let a = out[0], b = out[1];
+check(a.observed && b.observed, 'presence from live sources');
 check(a.port == 'lan2' && a.reserved_ip == '192.168.1.4' && length(a.ipv4) == 1 && length(a.ipv6) == 1, 'wired');
 check(a.model_source == 'hostname' && a.vendor == 'Specific', 'OUI and model');
 check(b.signal == -49 && b.status == 'online' && !b.vendor && !b.model, 'private WiFi');
@@ -72,7 +73,31 @@ s.uptime = 201; check(!api.aggregate(s, {}, 1001, []).clients[1].device_type, 'e
 s.uptime = 100; s.hints[b.mac].ip = '192.168.1.20';
 check(!api.aggregate(s, {}, 1001, []).clients[1].device_type, 'wrong lease');
 s.neigh = []; s.fdb = []; s.wifi = {};
-check(api.aggregate(s, {}, 1050, []).clients[0].status == 'unknown', 'no live source unknown');
+let idle = api.aggregate(s, {}, 1050, []).clients;
+check(idle[0].status == 'unknown' && idle[0].observed === false && length(idle[0].ipv4) == 1, 'lease is not presence');
+check(idle[1].status == 'unknown' && idle[1].observed === false, 'WiFi lease is not presence');
+s.neigh = ['fe80::108 dev br-lan lladdr 02:11:22:33:44:55 STALE'];
+let stale = api.aggregate(s, {}, 1050, []).clients[1];
+check(stale.status == 'unknown' && stale.observed === false && index(stale.ipv6, 'fe80::108') >= 0, 'stale is address only');
+s.neigh = ['fe80::beef dev br-lan lladdr 02:11:22:33:44:99 STALE'];
+let phantom = false;
+for (let c in api.aggregate(s, {}, 1050, []).clients) if (c.mac == '02:11:22:33:44:99') phantom = true;
+check(!phantom, 'stale cannot create a row');
+s.neigh = ['192.168.1.4 dev br-lan lladdr 00:11:22:33:44:55 DELAY'];
+let probing = api.aggregate(s, {}, 1050, []).clients[0];
+check(probing.observed === true && probing.status == 'recent', 'active neighbor probe');
+s.neigh = [];
+s.fdb = ['00:11:22:33:44:55 dev ap0 master br-lan'];
+s.wifi = {ap0:{stats, name:'lan', ssid:'test', band:'5 GHz', stations:[], assocKnown:true}};
+let wifiIdle = api.aggregate(s, {}, 1050, []).clients[0];
+check(wifiIdle.observed === false && wifiIdle.connection == 'unknown', 'unassociated WiFi FDB is not presence');
+s.wifi.ap0.stations = ['00:11:22:33:44:55  -50 dBm'];
+let wifiLive = api.aggregate(s, {}, 1050, []).clients[0];
+check(wifiLive.observed === true && wifiLive.status == 'online', 'association is presence');
+s.wifi.ap0.assocKnown = false; s.wifi.ap0.stations = [];
+let wifiFallback = api.aggregate(s, {}, 1050, []).clients[0];
+check(wifiFallback.observed === true && wifiFallback.status == 'recent', 'WiFi FDB fallback when assoclist unavailable');
+s.fdb = []; s.wifi = {};
 
 // Historical sightings: first overview is a quiet baseline, then new MACs
 // remain flagged until explicitly acknowledged and survive a module reload.
